@@ -153,6 +153,12 @@ class ConcreteScheduleNode : public ScheduleNode {
   /******** Schedule: Reduction ********/
   SBlockRV RFactor(const LoopRV& loop_rv, int factor_axis) override;
   SBlockRV DecomposeReduction(const SBlockRV& block_rv, const LoopRV& loop_rv) override;
+  SBlockRV RollingUpdate(const SBlockRV& block_rv, const LoopRV& loop_rv,
+                         int factor_axis) override;
+  SBlockRV SplitKUpdate(const SBlockRV& block_rv, const LoopRV& loop_rv,
+                        int factor_axis) override;
+  ffi::Array<SBlockRV> SplitScanBuffer(const SBlockRV& block_rv, const LoopRV& loop_rv,
+                                       int write_buffer_index) override;
   void PadEinsum(const SBlockRV& block_rv, const ffi::Array<Integer>& padding) override;
   /******** Schedule: SBlock annotation ********/
   void StorageAlign(const SBlockRV& block_rv, int buffer_index, int axis, int factor,

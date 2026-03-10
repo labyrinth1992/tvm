@@ -889,6 +889,44 @@ SBlockRV ConcreteScheduleNode::RFactor(const LoopRV& loop_rv, int factor_axis) {
   return CreateRV<SBlockRV>(result);
 }
 
+SBlockRV ConcreteScheduleNode::RollingUpdate(const SBlockRV& block_rv, const LoopRV& loop_rv,
+                                             int factor_axis) {
+  StmtSRef result{nullptr};
+  TVM_TIR_SCHEDULE_BEGIN();
+  result = s_tir::RollingUpdate(state_, this->GetSRef(block_rv), this->GetSRef(loop_rv),
+                                factor_axis);
+  TVM_TIR_SCHEDULE_END("rolling-update", this->error_render_level_);
+  this->state_->DebugVerify();
+  return CreateRV<SBlockRV>(result);
+}
+
+SBlockRV ConcreteScheduleNode::SplitKUpdate(const SBlockRV& block_rv, const LoopRV& loop_rv,
+                                            int factor_axis) {
+  StmtSRef result{nullptr};
+  TVM_TIR_SCHEDULE_BEGIN();
+  result = s_tir::SplitKUpdate(state_, this->GetSRef(block_rv), this->GetSRef(loop_rv),
+                               factor_axis);
+  TVM_TIR_SCHEDULE_END("split-k-update", this->error_render_level_);
+  this->state_->DebugVerify();
+  return CreateRV<SBlockRV>(result);
+}
+
+ffi::Array<SBlockRV> ConcreteScheduleNode::SplitScanBuffer(const SBlockRV& block_rv,
+                                                           const LoopRV& loop_rv,
+                                                           int write_buffer_index) {
+  ffi::Array<StmtSRef> results;
+  TVM_TIR_SCHEDULE_BEGIN();
+  results = s_tir::SplitScanBuffer(state_, this->GetSRef(block_rv), this->GetSRef(loop_rv),
+                                   write_buffer_index);
+  TVM_TIR_SCHEDULE_END("split-scan-buffer", this->error_render_level_);
+  this->state_->DebugVerify();
+  ffi::Array<SBlockRV> return_blocks;
+  for (const StmtSRef& block_sref : results) {
+    return_blocks.push_back(CreateRV<SBlockRV>(block_sref));
+  }
+  return return_blocks;
+}
+
 /******** Schedule: Blockize & Tensorize ********/
 SBlockRV ConcreteScheduleNode::Blockize(const LoopRV& loop_rv, bool preserve_unit_iters) {
   StmtSRef result{nullptr};

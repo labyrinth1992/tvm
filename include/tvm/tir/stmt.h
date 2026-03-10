@@ -971,6 +971,15 @@ constexpr const char* double_buffer_write = "double_buffer_write";
 constexpr const char* scan_update_scope = "scan_update_scope";
 /*! \brief Mark of scan init scope */
 constexpr const char* scan_init_scope = "scan_init_scope";
+/*!
+ * \brief Annotation key for the scan dimension of a transformed scan buffer.
+ * Used by rolling-update related schedule primitives.
+ */
+constexpr const char* tir_scan_buf_dim = "tir.scan_buffer_dim";
+/*!
+ * \brief Annotation key for rfactor metadata used by rolling-update/split-k update.
+ */
+constexpr const char* tir_rfactor_data = "tir.rfactor_data";
 /*! \brief Mark stores/loads with theirs bounds.  */
 constexpr const char* buffer_bound = "buffer_bound";
 /*!

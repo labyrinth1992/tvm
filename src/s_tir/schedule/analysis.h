@@ -488,6 +488,33 @@ std::pair<ffi::Array<PrimExpr>, ffi::Array<BufferStore>> GetInitValuesAndUpdates
     const ffi::Optional<ScheduleState>& self, SBlock block);
 
 /*!
+ * \brief Describes a self-reduction: `lhs = reducer(lhs, rhs)`. Produced by
+ * `MatchSelfReduction`.
+ * \sa MatchSelfReduction
+ */
+struct SelfReductionMatchResult {
+  CommReducer reducer;
+  PrimExpr init_value;
+  BufferStore update;
+  BufferLoad lhs;
+  PrimExpr rhs;
+};
+
+/*!
+ * \brief Match the SBlock's i-th BufferStore against the pattern `LHS = f(LHS, RHS)` where `f` is
+ * a commutative reducer and `LHS` is a buffer access.
+ * \param self The schedule state, used for error reporting
+ * \param block The SBlock to be matched
+ * \param write_index The index of the write buffer to be matched. If std::nullopt, this checks
+ * that the block only has one write buffer.
+ * \note Any pattern non-match will throw an error.
+ * \return The match result: (reducer, init value, update store, LHS, RHS)
+ */
+SelfReductionMatchResult MatchSelfReduction(const ffi::Optional<ScheduleState>& self,
+                                            const SBlock& block,
+                                            std::optional<size_t> write_index);
+
+/*!
  * \brief Check whether the input array of IterVars only contains data-parallel and reduction block
  * iters
  * \param iters The input array of IterVars to be checked

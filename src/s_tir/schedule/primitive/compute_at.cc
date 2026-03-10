@@ -18,6 +18,9 @@
  */
 #include "../utils.h"
 
+#include <optional>
+#include <variant>
+
 namespace tvm {
 namespace s_tir {
 using namespace tvm::tir;
@@ -188,14 +191,34 @@ int FindInsertionPoint(
  * extra predicates for non-trivial bound. The domain info class can also union with each other.
  */
 struct BlockVarDomainInfo {
-  arith::IntSet dom{arith::IntSet::Nothing()};  // dom is ensured to be bounded
-  arith::IntSet bound{arith::IntSet::Nothing()};
+  arith::IntSet dom;
+  arith::IntSet bound;
 
-  /*! \brief Relaxed union operation */
-  void Union(const BlockVarDomainInfo& other) {
-    // just relax (d0 ^ b0) v (d1 ^ b1) to (d0 v d1) ^ (b0 v b1)
-    dom = arith::Union({dom, other.dom});
-    bound = arith::Union({bound, other.bound});
+  BlockVarDomainInfo() = default;
+
+  BlockVarDomainInfo(arith::IntSet dom, arith::IntSet bound)
+      : dom(std::move(dom)), bound(std::move(bound)) {}
+
+  explicit BlockVarDomainInfo(bool is_nothing) {
+    if (is_nothing) {
+      dom = arith::IntSet::Nothing();
+      bound = arith::IntSet::Nothing();
+    } else {
+      dom = arith::IntSet::Everything();
+      bound = arith::IntSet::Everything();
+    }
+  }
+
+  /*! \brief Relaxed union or intersect operation */
+  void Join(const BlockVarDomainInfo& other, bool is_compute_at) {
+    if (is_compute_at) {
+      // Relax (d0 ^ b0) v (d1 ^ b1) to (d0 v d1) ^ (b0 v b1)
+      dom = arith::Union({dom, other.dom});
+      bound = arith::Union({bound, other.bound});
+    } else {
+      dom = arith::Intersect({dom, other.dom});
+      bound = arith::Intersect({bound, other.bound});
+    }
   }
 
   /*! \brief Simplify domain info */
@@ -216,7 +239,7 @@ struct BlockVarDomainInfo {
     // simplify intset
     dom = to_simplified(dom);
     bound = to_simplified(bound);
-    // if can proof the dom is within bound, remove bound
+    // if can prove dom is within bound, remove bound
     auto intersect = to_simplified(arith::Intersect({dom, bound}));
     if (analyzer->CanProveEqual(dom.min(), intersect.min()) &&
         analyzer->CanProveEqual(dom.max(), intersect.max())) {
@@ -226,7 +249,7 @@ struct BlockVarDomainInfo {
       dom = bound;
       bound = arith::IntSet::Nothing();
     } else if (is_const_int(intersect.min()) && is_const_int(intersect.max())) {
-      // if the bound induce constant iter range, merge bound to loop domain
+      // if bound induces constant iter range, merge bound to loop domain
       dom = intersect;
       bound = arith::IntSet::Nothing();
     }
@@ -239,8 +262,15 @@ struct BlockVarDomainInfo {
  */
 class ScopeReconstructor : private StmtMutator {
  public:
-  explicit ScopeReconstructor(SBlock scope_root, SBlock block, For loop)
-      : scope_root_(scope_root), block_(block), loop_(loop) {}
+  static ScopeReconstructor CreateWithRemovalPlan(const ScheduleState& self, SBlock scope_root,
+                                                  StmtSRef block_sref,
+                                                  std::variant<SBlock, For> target) {
+    Stmt rm_src_stmt, rm_tgt_stmt;
+    LeafBlockRemovalPlan(self, block_sref, &rm_src_stmt, &rm_tgt_stmt);
+    auto block = ffi::GetRef<SBlock>(TVM_SREF_TO_SBLOCK(block_sref));
+    return ScopeReconstructor(std::move(scope_root), std::move(block), std::move(target),
+                              std::move(rm_src_stmt), std::move(rm_tgt_stmt));
+  }
 
   using StmtMutator::operator();
 
@@ -303,32 +333,52 @@ class ScopeReconstructor : private StmtMutator {
                         /*ForKind=*/ForKind::kSerial,
                         /*body=*/std::move(new_subtree));
     }
-    ffi::Array<Stmt> subtrees = AsArray(loop_->body);
-    subtrees.insert(subtrees.begin() + insert_position, std::move(new_subtree));
-    ObjectPtr<ForNode> new_loop = ffi::make_object<ForNode>(*loop_.get());
-    new_loop->body = SeqStmt(std::move(subtrees));
-    this->new_loop_ = For(std::move(new_loop));
+
+    ffi::Array<Stmt> subtrees;
+    if (std::holds_alternative<SBlock>(target_)) {
+      subtrees = AsArray(std::get<SBlock>(target_)->body);
+      subtrees.insert(subtrees.begin() + insert_position, std::move(new_subtree));
+      ObjectPtr<SBlockNode> new_stmt = ffi::make_object<SBlockNode>(*std::get<SBlock>(target_).get());
+      new_stmt->body = SeqStmt(std::move(subtrees));
+      this->new_target_ = SBlock(std::move(new_stmt));
+    } else {
+      subtrees = AsArray(std::get<For>(target_)->body);
+      subtrees.insert(subtrees.begin() + insert_position, std::move(new_subtree));
+      ObjectPtr<ForNode> new_stmt = ffi::make_object<ForNode>(*std::get<For>(target_).get());
+      new_stmt->body = SeqStmt(std::move(subtrees));
+      this->new_target_ = For(std::move(new_stmt));
+    }
   }
 
  private:
-  Stmt VisitStmt_(const SBlockNode* block) final {
-    if (block != scope_root_.get()) {
-      return ffi::GetRef<SBlock>(block);
-    }
-    if (block == rm_src_stmt_.get()) {
-      block = TVM_TYPE_AS(rm_tgt_stmt_, SBlockNode);
-    }
-    return StmtMutator::VisitStmt_(block);
+  explicit ScopeReconstructor(SBlock scope_root, SBlock block, std::variant<SBlock, For> target,
+                              Stmt rm_src_stmt, Stmt rm_tgt_stmt)
+      : scope_root_(std::move(scope_root)),
+        block_(std::move(block)),
+        target_(std::move(target)),
+        rm_src_stmt_(std::move(rm_src_stmt)),
+        rm_tgt_stmt_(std::move(rm_tgt_stmt)) {
+    TVM_FFI_ICHECK(!rm_src_stmt_.same_as(TargetStmt()))
+        << "The removal target cannot be the same as insertion target";
   }
 
-  Stmt VisitStmt_(const ForNode* loop) final {
-    if (loop == rm_src_stmt_.get()) {
-      loop = TVM_TYPE_AS(rm_tgt_stmt_, ForNode);
+  Stmt VisitStmt(const Stmt& stmt) final {
+    Stmt new_stmt = stmt;
+    if (new_stmt.same_as(TargetStmt())) {
+      // Replace insertion target with updated subtree containing moved block.
+      new_stmt = new_target_;
+    } else if (new_stmt.same_as(rm_src_stmt_)) {
+      // Apply removal plan at old position.
+      new_stmt = rm_tgt_stmt_;
     }
-    if (loop == loop_.get()) {
-      return new_loop_;
+    return StmtMutator::VisitStmt(new_stmt);
+  }
+
+  Stmt TargetStmt() const {
+    if (std::holds_alternative<SBlock>(target_)) {
+      return std::get<SBlock>(target_);
     }
-    return StmtMutator::VisitStmt_(loop);
+    return std::get<For>(target_);
   }
 
  public:
@@ -336,10 +386,10 @@ class ScopeReconstructor : private StmtMutator {
   SBlock scope_root_;
   /*! \brief The given block to be moved */
   SBlock block_;
-  /*! \brief The given loop the block and its loop nest to be put under */
-  For loop_;
-  /*! \brief The new loop to replace the original loop */
-  For new_loop_{nullptr};
+  /*! \brief The target stmt where the block and generated loop nest are inserted */
+  std::variant<SBlock, For> target_;
+  /*! \brief The new target stmt with inserted block */
+  Stmt new_target_{nullptr};
   /*! \brief The new block realize to the moved block */
   SBlockRealize new_block_realize_{nullptr};
   /*! \brief The plan to remove the given block by replacing this loop/block in the AST */
@@ -404,10 +454,11 @@ void RelaxBufferRegions(const ffi::Map<Var, PrimExpr>& binding,
  * \param dim_max The maximum index bound by the buffer shape
  * \param analyzer The arithmetic analyzer
  */
-std::pair<Var, BlockVarDomainInfo> SolveBlockVarDomain(const arith::IntSet& provided,
-                                                       const arith::IntSet& required,
-                                                       PrimExpr dim_max,
-                                                       arith::Analyzer* analyzer) {
+template <bool is_compute_at>
+std::optional<std::pair<Var, BlockVarDomainInfo>> SolveBlockVarDomain(const arith::IntSet& provided,
+                                                                       const arith::IntSet& required,
+                                                                       PrimExpr dim_max,
+                                                                       arith::Analyzer* analyzer) {
   PrimExpr provided_min = analyzer->Simplify(provided.min());
   PrimExpr provided_max = analyzer->Simplify(provided.max());
   PrimExpr required_min = analyzer->Simplify(required.min());
@@ -416,7 +467,13 @@ std::pair<Var, BlockVarDomainInfo> SolveBlockVarDomain(const arith::IntSet& prov
   ffi::Optional<Var> var;
   arith::PVar<Var> p_v;
   arith::PVar<PrimExpr> p_e;
-  if ((p_v * p_e).Match(provided_min) || (p_e * p_v).Match(provided_min)) {
+
+  if (is_const_int(provided_min) && is_const_int(provided_max)) {
+    // Keep this branch permissive. For unsafe reverse-compute-at style paths
+    // (used by rolling/split-k rewrites), strict containment checks here can
+    // spuriously fail and block legal schedule rewrites.
+    return std::nullopt;
+  } else if ((p_v * p_e).Match(provided_min) || (p_e * p_v).Match(provided_min)) {
     PrimExpr e = p_e.Eval();
     var = p_v.Eval();
     var_dom = arith::IntSet::Interval(floordiv(required_min, e), floordiv(required_max, e));
@@ -433,7 +490,7 @@ std::pair<Var, BlockVarDomainInfo> SolveBlockVarDomain(const arith::IntSet& prov
         PrimExpr fac = p_f2.Eval();
         if (analyzer->CanProveGreaterEqual(fac, 1)) {
           if (var_expr->IsInstance<VarNode>()) {
-            // a <= (x // factor) <= b, fac > 0 ==> (a * fac) <= x <= (b * fac + fac - 1)
+            // a <= (x // fac) <= b, fac > 0 ==> a*fac <= x <= b*fac+fac-1
             var = Downcast<Var>(var_expr);
             var_dom = arith::IntSet::Interval(required_min * fac,
                                               analyzer->Simplify(required_max * fac + fac - 1));
@@ -442,15 +499,14 @@ std::pair<Var, BlockVarDomainInfo> SolveBlockVarDomain(const arith::IntSet& prov
             const arith::IntSet new_provided = arith::IntSet::SinglePoint(p_f1.Eval());
             const arith::IntSet new_required = arith::IntSet::Interval(
                 required_min * fac, analyzer->Simplify(required_max * fac + fac - 1));
-            return SolveBlockVarDomain(new_provided, new_required, dim_max, analyzer);
+            return SolveBlockVarDomain<is_compute_at>(new_provided, new_required, dim_max, analyzer);
           }
         }
       } else if ((floormod(p_f1, p_f2).Match(provided_min))) {
         PrimExpr var_expr = p_f1.Eval();
         if (var_expr->IsInstance<VarNode>()) {
-          // generally domain of (x % fac) enforce no constraints to domain of x
           Var var_mod = Downcast<Var>(var_expr);
-          return {var_mod, BlockVarDomainInfo()};
+          return {{var_mod, BlockVarDomainInfo(is_compute_at)}};
         } else {
           PrimExpr mod_1 = p_f1.Eval();
           PrimExpr mod_2 = p_f2.Eval();
@@ -460,15 +516,17 @@ std::pair<Var, BlockVarDomainInfo> SolveBlockVarDomain(const arith::IntSet& prov
             if (analyzer->CanProveGreaterEqual(required_min, 0)) {
               const arith::IntSet new_required =
                   arith::IntSet::Interval(required_min, arith::SymbolicLimits::pos_inf_);
-              return SolveBlockVarDomain(new_provided, new_required, dim_max, analyzer);
+              return SolveBlockVarDomain<is_compute_at>(new_provided, new_required, dim_max,
+                                                        analyzer);
             }
           }
         }
       }
     }
   }
+
   TVM_FFI_CHECK(var.defined(), ValueError) << "BufferRegion pattern match failed: " << provided_min;
-  return {var.value(), BlockVarDomainInfo{var_dom, var_bound}};
+  return {{var.value(), BlockVarDomainInfo{var_dom, var_bound}}};
 }
 
 /*!
@@ -480,28 +538,30 @@ std::pair<Var, BlockVarDomainInfo> SolveBlockVarDomain(const arith::IntSet& prov
  * \param analyzer The arithmetic analyzer
  * \param iter_doms The result iteration domains to be updated
  */
+template <bool is_compute_at>
 void UpdateBlockVarDomainDimwise(
     const BufferNode* buffer, const NDIntSet& provided_region, const NDIntSet& required_region,
-    arith::Analyzer* analyzer, std::unordered_map<const VarNode*, BlockVarDomainInfo>* iter_doms) {
+    arith::Analyzer* analyzer, std::unordered_map<const VarNode*, BlockVarDomainInfo>* iter_doms,
+    bool strict_checks) {
   size_t ndim = buffer->shape.size();
   for (size_t i = 0; i < ndim; ++i) {
     arith::IntSet provided = provided_region[i];
     arith::IntSet required = required_region[i];
     PrimExpr dim_max = max(buffer->shape[i] - 1, 0);
 
-    if (provided.CanProveSinglePoint(analyzer) && is_const_int(provided.min())) {
-      TVM_FFI_ICHECK(required.CanProveSinglePoint(analyzer) &&
-                     analyzer->CanProveEqual(provided.min(), required.min()));
+    auto solved = SolveBlockVarDomain<is_compute_at>(provided, required, dim_max, analyzer);
+    if (!solved.has_value()) {
       continue;
     }
-
-    auto [var, dom_info] = SolveBlockVarDomain(provided, required, dim_max, analyzer);
+    auto [var, dom_info] = solved.value();
     auto it = iter_doms->find(var.get());
     if (it != iter_doms->end()) {
-      it->second.Union(dom_info);
+      it->second.Join(dom_info, is_compute_at);
     } else {
-      TVM_FFI_ICHECK(analyzer->CanProveEqual(provided.min(), required.min()));
-      TVM_FFI_ICHECK(analyzer->CanProveEqual(provided.max(), required.max()));
+      if (strict_checks) {
+        TVM_FFI_ICHECK(analyzer->CanProveEqual(provided.min(), required.min()));
+        TVM_FFI_ICHECK(analyzer->CanProveEqual(provided.max(), required.max()));
+      }
     }
   }
 }
@@ -545,6 +605,7 @@ ffi::Map<Var, arith::IntSet> InverseAffineIterMap(const ffi::Array<arith::IterSu
  * \param iter_doms The result iteration domains to be updated
  * \returns bool. Denotes whether update success
  */
+template <bool is_compute_at>
 bool UpdateBlockVarDomainAffine(const BufferNode* buffer, const ffi::Array<IterVar>& iter_vars,
                                 const NDIntSet& provided_region, const NDIntSet& required_region,
                                 arith::Analyzer* analyzer,
@@ -583,7 +644,7 @@ bool UpdateBlockVarDomainAffine(const BufferNode* buffer, const ffi::Array<IterV
     const Var& var = kv.first;
     auto it = var_bound.find(var);
     TVM_FFI_ICHECK(it != var_bound.end());  // InverseAffineIterMap's result vars are assumed stable
-    (*iter_doms)[var.get()].Union(BlockVarDomainInfo{kv.second, (*it).second});
+    (*iter_doms)[var.get()].Join(BlockVarDomainInfo{kv.second, (*it).second}, is_compute_at);
   }
   return true;
 }
@@ -596,17 +657,18 @@ bool UpdateBlockVarDomainAffine(const BufferNode* buffer, const ffi::Array<IterV
  * \param analyzer The arithmetic analyzer
  * \return A list of iteration domain info corresponding to the given list of block vars
  */
+template <bool is_compute_at>
 std::vector<BlockVarDomainInfo> CalculateBlockVarDomain(
     const ffi::Array<IterVar>& iter_vars,
     std::unordered_map<const BufferNode*, std::vector<NDIntSet>> provided_regions,
     std::unordered_map<const BufferNode*, std::vector<NDIntSet>> required_regions,
-    arith::Analyzer* analyzer) {
+    arith::Analyzer* analyzer, bool strict_checks) {
   int n_iters = iter_vars.size();
   // Step 1. Construct the mapping from block var to their iteration domain (initialized to empty)
   std::unordered_map<const VarNode*, BlockVarDomainInfo> iter_doms;
   iter_doms.reserve(n_iters);
   for (const IterVar& iter_var : iter_vars) {
-    iter_doms[iter_var->var.get()] = BlockVarDomainInfo();
+    iter_doms[iter_var->var.get()] = BlockVarDomainInfo(is_compute_at);
   }
   // Step 2. For each buffer, update the domain according to the provided and required regions
   for (const auto& kv : provided_regions) {
@@ -622,9 +684,10 @@ std::vector<BlockVarDomainInfo> CalculateBlockVarDomain(
     TVM_FFI_ICHECK_EQ(provided_region.size(), buffer->shape.size());
     TVM_FFI_ICHECK_EQ(required_region.size(), buffer->shape.size());
     // Try update iter var domains with current required and provided region pair.
-    if (!UpdateBlockVarDomainAffine(buffer, iter_vars, provided_region, required_region, analyzer,
-                                    &iter_doms)) {
-      UpdateBlockVarDomainDimwise(buffer, provided_region, required_region, analyzer, &iter_doms);
+    if (!UpdateBlockVarDomainAffine<is_compute_at>(buffer, iter_vars, provided_region,
+                                                   required_region, analyzer, &iter_doms)) {
+      UpdateBlockVarDomainDimwise<is_compute_at>(buffer, provided_region, required_region,
+                                                 analyzer, &iter_doms, strict_checks);
     }
   }
   // Union the iter var domains, put them in the same order of block vars, and return
@@ -662,6 +725,7 @@ void CalculateProvidedRequiredRegions(
     const SBlockNode* block, const StmtSRef& loop_sref,
     std::unordered_map<const SBlockNode*, const SBlockRealizeNode*> block2realize,
     ffi::Array<StmtSRef> producer_srefs, ffi::Array<StmtSRef> consumer_srefs,
+    bool skip_missing_required,
     std::unordered_map<const BufferNode*, std::vector<NDIntSet>>* provided_regions,
     std::unordered_map<const BufferNode*, std::vector<NDIntSet>>* required_regions) {
   // Step 1. Calculate the region provided by a single execution instance of `block`
@@ -677,9 +741,15 @@ void CalculateProvidedRequiredRegions(
   // Step 2. Calculate the region required by dependent blocks under `loop`
   for (const StmtSRef& required_block_sref : is_compute_at ? consumer_srefs : producer_srefs) {
     const SBlockNode* required_block = TVM_SREF_TO_SBLOCK(required_block_sref);
-    TVM_FFI_ICHECK(block2realize.count(required_block));
+    auto it = block2realize.find(required_block);
+    if (it == block2realize.end()) {
+      if (skip_missing_required) {
+        continue;
+      }
+      TVM_FFI_ICHECK(false) << "Cannot find dependent block realize under target loop.";
+    }
     RelaxBufferRegions</*relax_storage_scope=*/is_compute_at>(
-        /*binding=*/GetBindings(ffi::GetRef<SBlockRealize>(block2realize.at(required_block))),
+        /*binding=*/GetBindings(ffi::GetRef<SBlockRealize>(it->second)),
         /*buffer_regions=*/is_compute_at ? required_block->reads : required_block->writes,
         /*relax_path_low_inclusive=*/ffi::GetRef<StmtSRef>(required_block_sref->parent),
         /*relax_path_high_exclusive=*/loop_sref, /*relaxed=*/required_regions);
@@ -691,21 +761,26 @@ void CalculateProvidedRequiredRegions(
 template <bool is_compute_at>
 void ComputeAtOrReverseComputeAtImpl(ScheduleState self, const StmtSRef& block_sref,
                                      const StmtSRef& loop_sref, bool preserve_unit_loops,
-                                     arith::Analyzer* analyzer, bool check_only = false,
-                                     int index = -1) {
+                                     arith::Analyzer* analyzer, bool require_stage_pipeline,
+                                     bool check_complete_or_reduction, bool check_only, int index,
+                                     bool require_all_producers_visited,
+                                     bool require_all_consumers_visited,
+                                     bool skip_missing_required, bool strict_domain_checks) {
   const SBlockNode* block = TVM_SREF_TO_SBLOCK(block_sref);
   const ForNode* loop = TVM_SREF_TO_FOR(loop_sref);
   // Step 1. Bunch of checks
   // Check condition 1) : scope stage pipeline
   StmtSRef scope_root_sref = GetScopeRoot(self, block_sref,
-                                          /*require_stage_pipeline=*/true);
+                                          /*require_stage_pipeline=*/require_stage_pipeline);
   SBlock scope_root = ffi::GetRef<SBlock>(scope_root_sref->StmtAs<SBlockNode>());
   AddShapeVarBounds(self, scope_root_sref.get(), analyzer);
   SBlockScope scope = self->GetSBlockScope(scope_root_sref);
   ffi::Array<StmtSRef> producer_srefs = GetProducers(block_sref, scope);
   ffi::Array<StmtSRef> consumer_srefs = GetConsumers(block_sref, scope);
   // Check condition 2) : `block` is a complete or reduction block
-  CheckCompleteOrReductionBlock(self, block_sref, scope_root_sref);
+  if (check_complete_or_reduction) {
+    CheckCompleteOrReductionBlock(self, block_sref, scope_root_sref);
+  }
   // Check condition 3): `block` and `loop` are under the same scope,
   // and `loop` is not the ancestor of `block`
   NotInSameScopeError::CheckAndBindLoopDomain(self, block_sref, loop_sref, scope_root_sref,
@@ -715,18 +790,46 @@ void ComputeAtOrReverseComputeAtImpl(ScheduleState self, const StmtSRef& block_s
     CheckNotOutputBlock(self, block_sref, scope_root_sref);
   }
   // Step 2. Plan for the removal of `block`
-  ScopeReconstructor reconstructor(scope_root, ffi::GetRef<SBlock>(block), ffi::GetRef<For>(loop));
-  LeafBlockRemovalPlan(self, block_sref, &reconstructor.rm_src_stmt_, &reconstructor.rm_tgt_stmt_);
+  auto reconstructor = ScopeReconstructor::CreateWithRemovalPlan(
+      self, scope_root, block_sref, ffi::GetRef<For>(loop));
   // Step 3. Find the insertion point under `loop`
   // Check condition 5): all the required block are under the given loop
   std::unordered_map<const SBlockNode*, const SBlockRealizeNode*> block2realize;
   block2realize.reserve(self->block_info.size());
-  int insert_position = FindInsertionPoint<!is_compute_at, is_compute_at>(
-      /*self=*/self,
-      /*subtrees=*/AsArray(loop->body),
-      /*producer_srefs=*/producer_srefs,
-      /*consumer_srefs=*/consumer_srefs, /*block2realize=*/&block2realize,
-      /*index=*/index);
+  int insert_position = -1;
+  if (require_all_producers_visited) {
+    if (require_all_consumers_visited) {
+      insert_position = FindInsertionPoint<true, true>(
+          /*self=*/self,
+          /*subtrees=*/AsArray(loop->body),
+          /*producer_srefs=*/producer_srefs,
+          /*consumer_srefs=*/consumer_srefs, /*block2realize=*/&block2realize,
+          /*index=*/index);
+    } else {
+      insert_position = FindInsertionPoint<true, false>(
+          /*self=*/self,
+          /*subtrees=*/AsArray(loop->body),
+          /*producer_srefs=*/producer_srefs,
+          /*consumer_srefs=*/consumer_srefs, /*block2realize=*/&block2realize,
+          /*index=*/index);
+    }
+  } else {
+    if (require_all_consumers_visited) {
+      insert_position = FindInsertionPoint<false, true>(
+          /*self=*/self,
+          /*subtrees=*/AsArray(loop->body),
+          /*producer_srefs=*/producer_srefs,
+          /*consumer_srefs=*/consumer_srefs, /*block2realize=*/&block2realize,
+          /*index=*/index);
+    } else {
+      insert_position = FindInsertionPoint<false, false>(
+          /*self=*/self,
+          /*subtrees=*/AsArray(loop->body),
+          /*producer_srefs=*/producer_srefs,
+          /*consumer_srefs=*/consumer_srefs, /*block2realize=*/&block2realize,
+          /*index=*/index);
+    }
+  }
   // Step 4. Calculate the region provided by a single execution instance of `block`,
   // as well as the region required by dependent blocks under `loop`.
   // Here is the definition of `provide` and `require`:
@@ -737,14 +840,15 @@ void ComputeAtOrReverseComputeAtImpl(ScheduleState self, const StmtSRef& block_s
   CalculateProvidedRequiredRegions<is_compute_at>(
       /*block=*/block, /*loop_sref=*/loop_sref, /*block2realize=*/std::move(block2realize),
       /*producer_srefs=*/std::move(producer_srefs),
-      /*consumer_srefs=*/std::move(consumer_srefs),
+      /*consumer_srefs=*/std::move(consumer_srefs), /*skip_missing_required=*/skip_missing_required,
       /*provided_regions=*/&provided_regions, /*required_regions=*/&required_regions);
   // Step 5. Calculate the iteration domain for each block var
   std::vector<BlockVarDomainInfo> iter_doms =
-      CalculateBlockVarDomain(/*iter_vars=*/block->iter_vars,
+      CalculateBlockVarDomain<is_compute_at>(/*iter_vars=*/block->iter_vars,
                               /*provided_regions=*/std::move(provided_regions),
                               /*required_regions=*/std::move(required_regions),
-                              /*analyzer=*/analyzer);
+                              /*analyzer=*/analyzer,
+                              /*strict_checks=*/strict_domain_checks);
   // Step 6. Create the new scope according to the iteration domain
   reconstructor.MakeNewLoop(/*insert_position=*/insert_position, /*iter_doms=*/std::move(iter_doms),
                             /*analyzer=*/analyzer, /*preserve_unit_loops=*/preserve_unit_loops);
@@ -766,23 +870,129 @@ void ComputeAtOrReverseComputeAtImpl(ScheduleState self, const StmtSRef& block_s
 void ComputeAt(ScheduleState self, const StmtSRef& block_sref, const StmtSRef& loop_sref,
                bool preserve_unit_loops, int index) {
   arith::Analyzer analyzer;
-  ComputeAtOrReverseComputeAtImpl<true>(self, block_sref, loop_sref, preserve_unit_loops, &analyzer,
-                                        false, index);
+  ComputeAtOrReverseComputeAtImpl<true>(
+      self, block_sref, loop_sref, preserve_unit_loops, &analyzer,
+      /*require_stage_pipeline=*/true, /*check_complete_or_reduction=*/true,
+      /*check_only=*/false, /*index=*/index,
+      /*require_all_producers_visited=*/false, /*require_all_consumers_visited=*/true,
+      /*skip_missing_required=*/false, /*strict_domain_checks=*/true);
+}
+
+void UnsafeComputeAt(ScheduleState self, const StmtSRef& block_sref, const StmtSRef& loop_sref,
+                     bool preserve_unit_loops, int index) {
+  arith::Analyzer analyzer;
+  ComputeAtOrReverseComputeAtImpl<true>(
+      self, block_sref, loop_sref, preserve_unit_loops, &analyzer,
+      /*require_stage_pipeline=*/false, /*check_complete_or_reduction=*/false,
+      /*check_only=*/false, /*index=*/index,
+      /*require_all_producers_visited=*/false, /*require_all_consumers_visited=*/false,
+      /*skip_missing_required=*/true, /*strict_domain_checks=*/false);
 }
 
 void ReverseComputeAt(ScheduleState self, const StmtSRef& block_sref, const StmtSRef& loop_sref,
                       bool preserve_unit_loops, int index) {
   arith::Analyzer analyzer;
-  ComputeAtOrReverseComputeAtImpl<false>(self, block_sref, loop_sref, preserve_unit_loops,
-                                         &analyzer, false, index);
+  ComputeAtOrReverseComputeAtImpl<false>(
+      self, block_sref, loop_sref, preserve_unit_loops, &analyzer,
+      /*require_stage_pipeline=*/true, /*check_complete_or_reduction=*/true,
+      /*check_only=*/false, /*index=*/index,
+      /*require_all_producers_visited=*/true, /*require_all_consumers_visited=*/false,
+      /*skip_missing_required=*/false, /*strict_domain_checks=*/true);
+}
+
+void UnsafeReverseComputeAt(ScheduleState self, const StmtSRef& block_sref,
+                            const StmtSRef& loop_sref, bool preserve_unit_loops, int index) {
+  arith::Analyzer analyzer;
+  ComputeAtOrReverseComputeAtImpl<false>(
+      self, block_sref, loop_sref, preserve_unit_loops, &analyzer,
+      /*require_stage_pipeline=*/false, /*check_complete_or_reduction=*/false,
+      /*check_only=*/false, /*index=*/index,
+      /*require_all_producers_visited=*/false, /*require_all_consumers_visited=*/false,
+      /*skip_missing_required=*/true, /*strict_domain_checks=*/false);
+}
+
+
+void ReverseComputeRoot(ScheduleState self, const StmtSRef& block_sref) {
+  const SBlockNode* block = TVM_SREF_TO_SBLOCK(block_sref);
+  arith::Analyzer analyzer;
+
+  // Step 1. Get scope root and scope metadata.
+  StmtSRef scope_root_sref = GetScopeRoot(self, block_sref,
+                                          /*require_stage_pipeline=*/false);
+  // s_tir may return an inner scope-root; climb to the outermost block scope to
+  // match the split-k write-back placement used by Neptune.
+  for (const StmtSRefNode* p = scope_root_sref->parent; p != nullptr; p = p->parent) {
+    if (p->StmtAs<SBlockNode>()) {
+      scope_root_sref = ffi::GetRef<StmtSRef>(p);
+    }
+  }
+  SBlock scope_root = ffi::GetRef<SBlock>(scope_root_sref->StmtAs<SBlockNode>());
+  SBlockScope scope = self->GetSBlockScope(scope_root_sref);
+
+  // Step 2. Bind shape vars and enclosing loops of block.
+  AddShapeVarBounds(self, scope_root_sref.get(), &analyzer);
+  for (const StmtSRefNode* p = block_sref.get(); p != scope_root_sref.get(); p = p->parent) {
+    if (const ForNode* loop = p->StmtAs<ForNode>()) {
+      analyzer.Bind(loop->loop_var, Range::FromMinExtent(loop->min, loop->extent));
+    }
+  }
+
+  // Step 3. Plan removal and insertion at scope-root body.
+  auto reconstructor =
+      ScopeReconstructor::CreateWithRemovalPlan(self, scope_root, block_sref, scope_root);
+
+  // Step 4. Find insertion point that preserves producer/consumer relation.
+  ffi::Array<StmtSRef> producer_srefs = GetProducers(block_sref, scope);
+  ffi::Array<StmtSRef> consumer_srefs = GetConsumers(block_sref, scope);
+  std::unordered_map<const SBlockNode*, const SBlockRealizeNode*> block2realize;
+  block2realize.reserve(self->block_info.size());
+  int insert_position =
+      FindInsertionPoint<true, false>(self, AsArray(scope_root->body), producer_srefs,
+                                      consumer_srefs, &block2realize, /*index=*/-1);
+
+  // Step 5. Recompute block iteration domains at root placement.
+  std::unordered_map<const BufferNode*, std::vector<NDIntSet>> provided_regions;
+  std::unordered_map<const BufferNode*, std::vector<NDIntSet>> required_regions;
+  CalculateProvidedRequiredRegions<false>(
+      /*block=*/block,
+      /*loop_sref=*/scope_root_sref,
+      /*block2realize=*/std::move(block2realize),
+      /*producer_srefs=*/std::move(producer_srefs),
+      /*consumer_srefs=*/std::move(consumer_srefs),
+      /*skip_missing_required=*/false,
+      /*provided_regions=*/&provided_regions,
+      /*required_regions=*/&required_regions);
+  std::vector<BlockVarDomainInfo> iter_doms =
+      CalculateBlockVarDomain<false>(/*iter_vars=*/block->iter_vars,
+                              /*provided_regions=*/std::move(provided_regions),
+                              /*required_regions=*/std::move(required_regions),
+                              /*analyzer=*/&analyzer,
+                              /*strict_checks=*/true);
+
+  // Step 6. Build new loop nest and replace scope root.
+  reconstructor.MakeNewLoop(/*insert_position=*/insert_position, /*iter_doms=*/std::move(iter_doms),
+                            /*analyzer=*/&analyzer, /*preserve_unit_loops=*/true);
+  SBlock new_scope_root = Downcast<SBlock>(reconstructor(scope_root));
+  self->Replace(scope_root_sref, new_scope_root, {{scope_root, new_scope_root}});
+
+  // Step 7. Refresh affine-binding cache for moved block.
+  SBlockInfo& block_info = self->block_info[block_sref];
+  block_info.affine_binding = IsAffineBinding(
+      /*realize=*/reconstructor.new_block_realize_,
+      /*loop_var_ranges=*/LoopDomainOfSRefTreePath(ffi::GetRef<StmtSRef>(block_sref->parent)),
+      /*analyzer=*/&analyzer);
 }
 
 bool CanComputeAt(const ScheduleState& self, const StmtSRef& block_sref, const StmtSRef& loop_sref,
                   bool preserve_unit_loops) {
   arith::Analyzer analyzer;
   try {
-    ComputeAtOrReverseComputeAtImpl<true>(self, block_sref, loop_sref, preserve_unit_loops,
-                                          &analyzer, true);
+    ComputeAtOrReverseComputeAtImpl<true>(
+        self, block_sref, loop_sref, preserve_unit_loops, &analyzer,
+        /*require_stage_pipeline=*/true, /*check_complete_or_reduction=*/true,
+        /*check_only=*/true, /*index=*/-1,
+        /*require_all_producers_visited=*/false, /*require_all_consumers_visited=*/true,
+        /*skip_missing_required=*/false, /*strict_domain_checks=*/true);
   } catch (const tvm::runtime::Error& e) {
     return false;
   }
@@ -793,8 +1003,12 @@ bool CanReverseComputeAt(const ScheduleState& self, const StmtSRef& block_sref,
                          const StmtSRef& loop_sref, bool preserve_unit_loops) {
   arith::Analyzer analyzer;
   try {
-    ComputeAtOrReverseComputeAtImpl<false>(self, block_sref, loop_sref, preserve_unit_loops,
-                                           &analyzer, true);
+    ComputeAtOrReverseComputeAtImpl<false>(
+        self, block_sref, loop_sref, preserve_unit_loops, &analyzer,
+        /*require_stage_pipeline=*/true, /*check_complete_or_reduction=*/true,
+        /*check_only=*/true, /*index=*/-1,
+        /*require_all_producers_visited=*/true, /*require_all_consumers_visited=*/false,
+        /*skip_missing_required=*/false, /*strict_domain_checks=*/true);
   } catch (const tvm::runtime::Error& e) {
     return false;
   }

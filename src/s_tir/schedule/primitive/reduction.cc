@@ -17,12 +17,61 @@
  * under the License.
  */
 #include <tvm/ffi/reflection/registry.h>
+#include <atomic>
+#include <algorithm>
+#include <functional>
+#include <optional>
+#include <string>
 
+#include "../../../support/utils.h"
 #include "../utils.h"
 
 namespace tvm {
 namespace s_tir {
 using namespace tvm::tir;
+
+namespace {
+
+bool SoftmaxRepairLogEnabled() {
+  static const bool enabled = support::BoolEnvironmentVar("TVM_S_TIR_SOFTMAX_REPAIR_LOG");
+  return enabled;
+}
+
+void SoftmaxRepairLog(const std::string& stage, const std::string& msg) {
+  if (SoftmaxRepairLogEnabled()) {
+    LOG(INFO) << "[s_tir][softmax_repair][" << stage << "] " << msg;
+  }
+}
+
+int64_t NextRepairRewriteId() {
+  static std::atomic<int64_t> counter{0};
+  return ++counter;
+}
+
+ffi::Array<BufferRegion> EnsureReadsCoverBufferLoads(ffi::Array<BufferRegion> reads, const Stmt& body) {
+  std::unordered_set<Buffer, ObjectPtrHash, ObjectPtrEqual> seen;
+  for (const BufferRegion& region : reads) {
+    seen.insert(region->buffer);
+  }
+  PostOrderVisit(body, [&](const ObjectRef& obj) {
+    if (const auto* load = obj.as<BufferLoadNode>()) {
+      Buffer buffer = load->buffer;
+      if (seen.count(buffer)) {
+        return;
+      }
+      ffi::Array<Range> full_region;
+      full_region.reserve(buffer->shape.size());
+      for (const PrimExpr& dim : buffer->shape) {
+        full_region.push_back(Range::FromMinExtent(0, dim));
+      }
+      reads.push_back(BufferRegion(buffer, full_region));
+      seen.insert(buffer);
+    }
+  });
+  return reads;
+}
+
+}  // namespace
 
 /*!
  * \brief A helper class to create a new scope that contains decomposed init body
@@ -978,6 +1027,8 @@ class WriteBackBlockCreator : public BaseBlockCreator {
     rf_buf_access_indices_ = std::move(rf_buf_access_indices);
   }
 
+  const ffi::Map<Var, PrimExpr>& GetVarMap() const { return var_map_; }
+
  private:
   void CreateAdditionalIter() final {
     // Create a new reduction block iter for the rfactor loop.
@@ -1293,6 +1344,975 @@ StmtSRef RFactor(ScheduleState self, const StmtSRef& rf_loop_sref, int factor_ax
   return new_block_srefs[0];
 }
 
+namespace {
+
+template <typename K, typename V>
+using ObjectMap = std::unordered_map<K, V, ObjectPtrHash, ObjectPtrEqual>;
+template <typename K>
+using ObjectSet = std::unordered_set<K, ObjectPtrHash, ObjectPtrEqual>;
+
+BufferRegion GetUniqueWrite(const SBlockNode* block) {
+  TVM_FFI_ICHECK_EQ(block->writes.size(), 1) << "Only one write buffer is supported";
+  return block->writes[0];
+}
+
+std::optional<std::tuple<bool, Buffer, size_t>> PreviousRollingUpdateAnnot(const SBlockNode* block) {
+  auto rf_buffer_annot_ = GetAnn<ffi::Array<ObjectRef>>(block, tir::attr::tir_rfactor_data);
+  if (!rf_buffer_annot_.defined()) {
+    return std::nullopt;
+  }
+  auto rf_buffer_annot = rf_buffer_annot_.value();
+  TVM_FFI_ICHECK_EQ(rf_buffer_annot.size(), 3);
+  auto is_writeback = Downcast<Bool>(rf_buffer_annot[0]);
+  auto rf_buffer = Downcast<Buffer>(rf_buffer_annot[1]);
+  auto factor_axis = Downcast<Integer>(rf_buffer_annot[2]);
+  return std::make_tuple(is_writeback->value, rf_buffer, static_cast<size_t>(factor_axis->value));
+}
+
+bool IsAnnotatedRFactorBlock(const SBlockNode* block) {
+  auto annot = PreviousRollingUpdateAnnot(block);
+  return annot.has_value() && !std::get<0>(annot.value());
+}
+
+bool IsIncompleteUnderLoop(const ScheduleState& self, const StmtSRef& block_sref,
+                           const StmtSRef& loop_sref) {
+  // 1) If `loop_sref` is not an ancestor loop of the block, it is complete under that loop.
+  auto loops = GetLoops(block_sref);
+  auto loop_it = std::find(loops.begin(), loops.end(), loop_sref);
+  if (loop_it == loops.end()) {
+    return false;
+  }
+  // 2) If any reduction iter-var uses `loop_sref`'s loop var, result is incomplete under loop.
+  //    If it uses loops outside `loop_sref`, currently unsupported.
+  auto br = GetSBlockRealize(self, block_sref);
+  std::unordered_set<const VarNode*> forbidden_loop_vars;
+  for (auto it = loops.begin(); it != loop_it; ++it) {
+    forbidden_loop_vars.insert(TVM_SREF_TO_FOR(*it)->loop_var.get());
+  }
+  auto loop = TVM_SREF_TO_FOR(loop_sref);
+  for (size_t i = 0; i < br->iter_values.size(); ++i) {
+    IterVar iv = br->block->iter_vars[i];
+    PrimExpr iv_expr = br->iter_values[i];
+    if (iv->iter_type != IterVarType::kCommReduce && iv->iter_type != IterVarType::kOrdered) {
+      continue;
+    }
+    bool uses_forbidden =
+        UsesVar(iv_expr, [&](const VarNode* var) { return forbidden_loop_vars.count(var) != 0; });
+    TVM_FFI_ICHECK(!uses_forbidden)
+        << "Reduction iter-var " << iv << " = " << iv_expr
+        << " uses loops outside target loop. This is not supported.";
+    bool uses_loop_var =
+        UsesVar(iv_expr, [&](const VarNode* var) { return var == loop->loop_var.get(); });
+    if (uses_loop_var) {
+      return true;
+    }
+  }
+  return false;
+}
+
+struct AfterLoopFinder {
+  AfterLoopFinder(const StmtSRef& scope_root_sref, const For& loop) : loop_(loop) {
+    bool is_after_loop = false;
+    PostOrderVisit(ffi::GetRef<Stmt>(scope_root_sref->stmt), [&](const ObjectRef& node) {
+      if (node.same_as(loop_)) {
+        is_after_loop = true;
+      } else if (const auto* block = node.as<SBlockNode>(); block && is_after_loop) {
+        blocks_after_loop_.insert(block);
+      }
+    });
+  }
+
+  bool IsReductionAfterLoop(const StmtSRef& block_sref) const {
+    auto block = TVM_SREF_TO_SBLOCK(block_sref);
+    bool has_reduce_iv = std::any_of(block->iter_vars.begin(), block->iter_vars.end(),
+                                     [](const IterVar& iv) {
+                                       return iv->iter_type == IterVarType::kCommReduce;
+                                     });
+    return has_reduce_iv && blocks_after_loop_.count(block);
+  }
+
+  For loop_;
+  std::unordered_set<const SBlockNode*> blocks_after_loop_;
+};
+
+auto FrontierBuildHelper(const ScheduleState& self, const StmtSRef& b0_sref,
+                         const StmtSRef& loop_sref, const StmtSRef& scope_root_sref) {
+  auto loop = ffi::GetRef<For>(TVM_SREF_TO_FOR(loop_sref));
+  AfterLoopFinder block_finder(scope_root_sref, loop);
+  auto BlockName = [](const StmtSRef& sref) -> std::string {
+    return std::string(TVM_SREF_TO_SBLOCK(sref)->name_hint);
+  };
+  auto JoinNames = [&](const std::vector<StmtSRef>& srefs) -> std::string {
+    std::string out = "[";
+    for (size_t i = 0; i < srefs.size(); ++i) {
+      if (i) {
+        out += ", ";
+      }
+      out += BlockName(srefs[i]);
+    }
+    out += "]";
+    return out;
+  };
+  auto JoinSetNames = [&](const ObjectSet<StmtSRef>& srefs) -> std::string {
+    std::vector<StmtSRef> vec;
+    vec.reserve(srefs.size());
+    for (const StmtSRef& sref : srefs) {
+      vec.push_back(sref);
+    }
+    return JoinNames(vec);
+  };
+
+  ObjectSet<StmtSRef> post_l_frontier, under_l_frontier, seen;
+  std::vector<StmtSRef> topo_order;
+  std::function<bool(const StmtSRef&)> Visitor = [&](const StmtSRef& cur_sref) -> bool {
+    seen.insert(cur_sref);
+    auto block = TVM_SREF_TO_SBLOCK(cur_sref);
+    bool incomplete_under_loop = IsIncompleteUnderLoop(self, cur_sref, loop_sref);
+    bool annotated_rfactor = IsAnnotatedRFactorBlock(block);
+    if (SoftmaxRepairLogEnabled()) {
+      SoftmaxRepairLog("frontier",
+                       "visit block=" + BlockName(cur_sref) +
+                           ", incomplete_under_loop=" + (incomplete_under_loop ? "1" : "0") +
+                           ", annotated_rfactor=" + (annotated_rfactor ? "1" : "0"));
+    }
+    if (incomplete_under_loop || annotated_rfactor) {
+      under_l_frontier.insert(cur_sref);
+      if (SoftmaxRepairLogEnabled()) {
+        SoftmaxRepairLog("frontier", "  -> under_l_frontier (cut recursion): " + BlockName(cur_sref));
+      }
+      return true;
+    }
+    if (!cur_sref.same_as(b0_sref) && block_finder.IsReductionAfterLoop(cur_sref)) {
+      post_l_frontier.insert(cur_sref);
+      if (SoftmaxRepairLogEnabled()) {
+        SoftmaxRepairLog("frontier", "  -> post_l_frontier (cut recursion): " + BlockName(cur_sref));
+      }
+      return true;
+    }
+    bool found_incomplete = false;
+    ffi::Array<StmtSRef> producers = GetProducers(self, cur_sref);
+    if (SoftmaxRepairLogEnabled()) {
+      std::vector<StmtSRef> producer_vec;
+      producer_vec.reserve(producers.size());
+      for (const StmtSRef& producer_sref : producers) {
+        producer_vec.push_back(producer_sref);
+      }
+      SoftmaxRepairLog("frontier",
+                       "  producers(" + BlockName(cur_sref) + ")=" + JoinNames(producer_vec));
+    }
+    for (const StmtSRef& producer_sref : producers) {
+      if (!seen.count(producer_sref)) {
+        found_incomplete |= Visitor(producer_sref);
+      } else if (SoftmaxRepairLogEnabled()) {
+        SoftmaxRepairLog("frontier", "  skip seen producer=" + BlockName(producer_sref));
+      }
+    }
+    if (found_incomplete) {
+      topo_order.push_back(cur_sref);
+      if (SoftmaxRepairLogEnabled()) {
+        SoftmaxRepairLog("frontier", "  -> topo_push " + BlockName(cur_sref));
+      }
+    }
+    if (SoftmaxRepairLogEnabled()) {
+      SoftmaxRepairLog("frontier",
+                       "leave block=" + BlockName(cur_sref) +
+                           ", found_incomplete=" + (found_incomplete ? "1" : "0"));
+    }
+    return found_incomplete;
+  };
+
+  Visitor(b0_sref);
+  if (topo_order.empty()) {
+    topo_order.push_back(b0_sref);
+  } else {
+    TVM_FFI_ICHECK(topo_order.back().same_as(b0_sref));
+  }
+  if (SoftmaxRepairLogEnabled()) {
+    SoftmaxRepairLog("frontier", "final under_l_frontier=" + JoinSetNames(under_l_frontier));
+    SoftmaxRepairLog("frontier", "final post_l_frontier=" + JoinSetNames(post_l_frontier));
+    SoftmaxRepairLog("frontier", "final topo_order=" + JoinNames(topo_order));
+  }
+  return std::make_tuple(post_l_frontier, under_l_frontier, topo_order);
+}
+
+struct ReduceBlockFrontier {
+  virtual bool HasIncompleteBuffer(const Buffer& buffer) const = 0;
+  virtual ~ReduceBlockFrontier() = default;
+};
+
+struct RollingUpdateBlockFrontier : ReduceBlockFrontier {
+  static std::tuple<RollingUpdateBlockFrontier, std::vector<StmtSRef>> Build(
+      const ScheduleState& self, const StmtSRef& block_sref, const StmtSRef& loop_sref,
+      const StmtSRef& scope_root_sref, size_t scan_dim) {
+    auto [post_l_frontier, under_l_frontier, topo_order] =
+        FrontierBuildHelper(self, block_sref, loop_sref, scope_root_sref);
+    TVM_FFI_ICHECK(post_l_frontier.empty())
+        << "Found post-loop reduction producers in rolling-update.";
+    return {RollingUpdateBlockFrontier(under_l_frontier, scan_dim), topo_order};
+  }
+
+  void ApplyAllReduceToScan(ScheduleState& self, const StmtSRef& loop_sref) {
+    for (const StmtSRef& block_sref : block_srefs_) {
+      auto scan_dim_annot = GetAnn<Integer>(block_sref, tir::attr::tir_scan_buf_dim);
+      if (scan_dim_annot.defined()) {
+        auto write = GetUniqueWrite(TVM_SREF_TO_SBLOCK(block_sref));
+        bufs_scan_dim_.emplace(write->buffer, static_cast<size_t>(scan_dim_annot.value()->value));
+      } else {
+        ReduceToScan(self, block_sref, loop_sref, /*write_buffer_index=*/0, arg_scan_dim_);
+        auto write = GetUniqueWrite(TVM_SREF_TO_SBLOCK(block_sref));
+        bufs_scan_dim_.emplace(write->buffer, arg_scan_dim_);
+      }
+    }
+  }
+
+  std::optional<size_t> GetScanDim(const Buffer& buffer) const {
+    auto it = bufs_scan_dim_.find(buffer);
+    if (it == bufs_scan_dim_.end()) {
+      return std::nullopt;
+    }
+    return it->second;
+  }
+
+  bool HasIncompleteBuffer(const Buffer& buffer) const final {
+    return GetScanDim(buffer).has_value();
+  }
+
+ private:
+  RollingUpdateBlockFrontier(ObjectSet<StmtSRef> block_srefs, size_t arg_scan_dim)
+      : arg_scan_dim_(arg_scan_dim), block_srefs_(std::move(block_srefs)) {}
+
+  size_t arg_scan_dim_;
+  ObjectSet<StmtSRef> block_srefs_;
+  ObjectMap<Buffer, size_t> bufs_scan_dim_;
+};
+
+class SplitKBufferLoadSubstituter : public StmtExprMutator {
+ public:
+  static std::pair<SBlock, bool> Run(
+      const SBlock& block, const ObjectMap<Buffer, std::pair<Buffer, size_t>>& wb_to_rf,
+      const Var& loop_var) {
+    SplitKBufferLoadSubstituter substituter(wb_to_rf, loop_var);
+    SBlock new_block = Downcast<SBlock>(substituter(block));
+    return {new_block, substituter.modified_};
+  }
+
+ private:
+  SplitKBufferLoadSubstituter(const ObjectMap<Buffer, std::pair<Buffer, size_t>>& wb_to_rf,
+                              const Var& loop_var)
+      : wb_to_rf_(wb_to_rf), loop_var_(loop_var) {}
+
+  PrimExpr VisitExpr_(const BufferLoadNode* op) final {
+    BufferLoad load = Downcast<BufferLoad>(StmtExprMutator::VisitExpr_(op));
+    auto it = wb_to_rf_.find(load->buffer);
+    if (it == wb_to_rf_.end()) {
+      return load;
+    }
+    auto [rf_buffer, rf_dim] = it->second;
+    ffi::Array<PrimExpr> indices = load->indices;
+    indices.insert(indices.begin() + rf_dim, loop_var_);
+    modified_ = true;
+    return BufferLoad(rf_buffer, indices);
+  }
+
+  const ObjectMap<Buffer, std::pair<Buffer, size_t>>& wb_to_rf_;
+  Var loop_var_;
+  bool modified_{false};
+};
+
+struct SplitKBlockFrontier : ReduceBlockFrontier {
+  static std::tuple<SplitKBlockFrontier, std::vector<StmtSRef>> Build(
+      const ScheduleState& self, const StmtSRef& block_sref, const StmtSRef& loop_sref,
+      const StmtSRef& scope_root_sref) {
+    auto [post_l_frontier, under_l_frontier, topo_order] =
+        FrontierBuildHelper(self, block_sref, loop_sref, scope_root_sref);
+    return {SplitKBlockFrontier(post_l_frontier, under_l_frontier), topo_order};
+  }
+
+  bool InitiateBlockBufferSubst(ScheduleState& self, const StmtSRef& block_sref,
+                                const StmtSRef& loop_sref) const {
+    if (wb_to_rf_.empty()) {
+      return false;
+    }
+    SBlock old_block = ffi::GetRef<SBlock>(TVM_SREF_TO_SBLOCK(block_sref));
+    Var loop_var = TVM_SREF_TO_FOR(loop_sref)->loop_var;
+    auto [new_block, modified] = SplitKBufferLoadSubstituter::Run(old_block, wb_to_rf_, loop_var);
+    if (!modified) {
+      return false;
+    }
+    PrimExpr loop_extent = TVM_SREF_TO_FOR(loop_sref)->extent;
+    Range split_range = Range::FromMinExtent(make_zero(loop_extent.dtype()), loop_extent);
+    ffi::Array<BufferRegion> rewritten_reads;
+    rewritten_reads.reserve(old_block->reads.size());
+    for (const BufferRegion& read_region : old_block->reads) {
+      auto it = wb_to_rf_.find(read_region->buffer);
+      if (it == wb_to_rf_.end()) {
+        rewritten_reads.push_back(read_region);
+      } else {
+        auto [rf_buffer, rf_dim] = it->second;
+        Region region = read_region->region;
+        region.insert(region.begin() + rf_dim, split_range);
+        rewritten_reads.push_back(BufferRegion(rf_buffer, region));
+      }
+    }
+    {
+      auto block_ptr = new_block.CopyOnWrite();
+      // Keep metadata synchronized with load substitution using deterministic region rewrite.
+      block_ptr->reads = std::move(rewritten_reads);
+      block_ptr->reads = EnsureReadsCoverBufferLoads(block_ptr->reads, block_ptr->body);
+      block_ptr->writes = old_block->writes;
+    }
+    self->Replace(block_sref, new_block, {{old_block, new_block}});
+    return true;
+  }
+
+  void FinishBlockBufferSubst(ScheduleState& self, const StmtSRef& block_sref,
+                              const StmtSRef& loop_sref) const {
+    For loop = ffi::GetRef<For>(TVM_SREF_TO_FOR(loop_sref));
+    Var loop_var = loop->loop_var;
+    PrimExpr loop_extent = loop->extent;
+    MutateAndReplaceSBlockRealize(self, block_sref, [&](SBlockRealize br) -> SBlockRealize {
+      Range split_range = Range::FromMinExtent(make_zero(loop_extent.dtype()), loop_extent);
+      auto [new_br, new_iv] = SplitVarFromIterVars(br, loop_var, split_range);
+      auto block = Downcast<SBlock>(Substitute(new_br->block, {{loop_var, new_iv->var}}));
+      return SBlockRealize(new_br->iter_values, new_br->predicate, block, new_br->span);
+    });
+  }
+
+  std::optional<std::pair<Buffer, size_t>> GetWBBufferFromRFBuffer(const Buffer& buffer) const {
+    auto it = rf_to_wb_.find(buffer);
+    if (it == rf_to_wb_.end()) {
+      return std::nullopt;
+    }
+    return it->second;
+  }
+
+  bool HasIncompleteBuffer(const Buffer& buffer) const final {
+    return GetWBBufferFromRFBuffer(buffer).has_value();
+  }
+
+ private:
+  SplitKBlockFrontier(const ObjectSet<StmtSRef>& post_l_frontier,
+                      const ObjectSet<StmtSRef>& under_l_frontier) {
+    auto GetSplitKAnnot = [](const SBlockNode* block) {
+      auto annot = PreviousRollingUpdateAnnot(block);
+      TVM_FFI_ICHECK(annot.has_value())
+          << "Block " << block->name_hint << " is expected to have annotation "
+          << tir::attr::tir_rfactor_data << " in split-k-update";
+      return annot.value();
+    };
+    for (const StmtSRef& block_sref : post_l_frontier) {
+      const SBlockNode* block = TVM_SREF_TO_SBLOCK(block_sref);
+      auto [is_writeback, rf_buffer, rf_dim] = GetSplitKAnnot(block);
+      TVM_FFI_ICHECK(is_writeback)
+          << "Block " << block->name_hint
+          << " is expected to be a write-back block in split-k-update";
+      Buffer write_buffer = GetUniqueWrite(block)->buffer;
+      wb_to_rf_[write_buffer] = std::make_pair(rf_buffer, rf_dim);
+      rf_to_wb_[rf_buffer] = std::make_pair(write_buffer, rf_dim);
+    }
+    for (const StmtSRef& block_sref : under_l_frontier) {
+      const SBlockNode* block = TVM_SREF_TO_SBLOCK(block_sref);
+      auto [is_writeback, wb_buffer, rf_dim] = GetSplitKAnnot(block);
+      TVM_FFI_ICHECK(!is_writeback)
+          << "Block " << block->name_hint
+          << " is expected to be an rfactor block in split-k-update";
+      Buffer rf_write_buffer = GetUniqueWrite(block)->buffer;
+      rf_to_wb_[rf_write_buffer] = std::make_pair(wb_buffer, rf_dim);
+    }
+  }
+
+  ObjectMap<Buffer, std::pair<Buffer, size_t>> wb_to_rf_;
+  ObjectMap<Buffer, std::pair<Buffer, size_t>> rf_to_wb_;
+};
+
+class BufferLoadRewriter : public ExprMutator {
+ public:
+  using FRewrite = std::function<PrimExpr(const BufferLoadNode*)>;
+
+  static PrimExpr Rewrite(const PrimExpr& expr, FRewrite frewrite) {
+    BufferLoadRewriter rewriter(std::move(frewrite));
+    return rewriter(expr);
+  }
+
+ private:
+  explicit BufferLoadRewriter(FRewrite frewrite) : frewrite_(std::move(frewrite)) {}
+
+  PrimExpr VisitExpr_(const BufferLoadNode* op) final { return frewrite_(op); }
+
+  FRewrite frewrite_;
+};
+
+struct ReduceRepairer {
+  using BufAndVxT = std::vector<std::tuple<BufferLoad, Var, Var>>;
+  using BufLoadRewriter = std::function<std::pair<BufferLoad, BufferLoad>(const BufferLoad&)>;
+
+  static std::optional<ReduceRepairer> DeriveSoftmaxRepairer(const CommReducer& reducer,
+                                                             PrimExpr combiner_rhs,
+                                                             const ReduceBlockFrontier& frontier);
+
+  static ReduceRepairer DeriveFromBlockExpr(const CommReducer& reducer, PrimExpr combiner_rhs,
+                                            const ReduceBlockFrontier& frontier);
+
+  SBlock RewriteBlockExpr(SBlock block, const ffi::Map<Var, PrimExpr>& iv_transform,
+                          BufLoadRewriter buf_load_rewriter, PrimExpr load_condition,
+                          arith::Analyzer& analyzer, bool apply_to_lhs) const;
+
+  ReduceRepairer() = default;
+  ReduceRepairer(PrimExpr h_expr, Var vr, BufAndVxT buf_and_vx)
+      : h_expr_(std::move(h_expr)), vr_(std::move(vr)), buf_and_vx_(std::move(buf_and_vx)) {}
+
+  PrimExpr h_expr_{};
+  Var vr_{};
+  BufAndVxT buf_and_vx_{};
+};
+
+StmtSRef FindUniqueBlockByName(const ScheduleState& self, const ffi::String& block_name) {
+  const PrimFuncNode* func = tir::FindEntryFunc(self->mod, nullptr);
+  TVM_FFI_ICHECK(func != nullptr) << "Cannot find entry function";
+  std::vector<const SBlockNode*> matches;
+  PostOrderVisit(func->body, [&](const ObjectRef& obj) {
+    if (const auto* block = obj.as<SBlockNode>()) {
+      if (block->name_hint == block_name) {
+        matches.push_back(block);
+      }
+    }
+  });
+  TVM_FFI_ICHECK_EQ(matches.size(), 1) << "Expected unique block name: " << block_name;
+  return self->stmt2ref.at(matches[0]);
+}
+
+SBlock MockInlineBlocks(const ScheduleState& base_state, const std::vector<StmtSRef>& blocks) {
+  // Perform inlining in a cloned ScheduleState so we don't mutate the caller state.
+  // Rolling-update may transiently produce IR that is not globally well-formed before repair.
+  // Mock-inline is a symbolic derivation path only, so disable global check on this clone.
+  ScheduleState new_state(base_state->mod, base_state->debug_mask, /*enable_check=*/false);
+  TVM_FFI_ICHECK(!blocks.empty());
+
+  std::vector<ffi::String> block_names;
+  block_names.reserve(blocks.size());
+  for (const StmtSRef& block_sref : blocks) {
+    block_names.push_back(TVM_SREF_TO_SBLOCK(block_sref)->name_hint);
+  }
+  ffi::String last_name = block_names.back();
+
+  for (size_t i = 0; i + 1 < block_names.size(); ++i) {
+    StmtSRef block_sref = FindUniqueBlockByName(new_state, block_names[i]);
+    s_tir::ComputeInline(new_state, block_sref);
+  }
+
+  StmtSRef last_sref = FindUniqueBlockByName(new_state, last_name);
+  return ffi::GetRef<SBlock>(TVM_SREF_TO_SBLOCK(last_sref));
+}
+
+std::optional<ReduceRepairer> ReduceRepairer::DeriveSoftmaxRepairer(
+    const CommReducer& reducer, PrimExpr combiner_rhs, const ReduceBlockFrontier& frontier) {
+  if (SoftmaxRepairLogEnabled()) {
+    LOG(INFO) << "[s_tir][softmax_repair][enter] combiner_rhs=" << combiner_rhs;
+  }
+  // Replace BufferLoad usages in combiner RHS by u*/x* symbolic vars.
+  std::unordered_map<const BufferLoadNode*, std::pair<Var, bool>> buf_load_subst;
+  bool has_incomplete = false;
+  PrimExpr g_expr = BufferLoadRewriter::Rewrite(combiner_rhs, [&](const BufferLoadNode* load) {
+    auto it = buf_load_subst.find(load);
+    if (it != buf_load_subst.end()) {
+      return PrimExpr(it->second.first);
+    }
+    bool is_incomplete = frontier.HasIncompleteBuffer(load->buffer);
+    has_incomplete |= is_incomplete;
+    ffi::String prefix = is_incomplete ? "x" : "u";
+    Var x(prefix + std::to_string(buf_load_subst.size()), load->dtype);
+    buf_load_subst.emplace(load, std::make_pair(x, is_incomplete));
+    return PrimExpr(x);
+  });
+  if (SoftmaxRepairLogEnabled()) {
+    LOG(INFO) << "[s_tir][softmax_repair][symbolic] g_expr=" << g_expr
+              << ", has_incomplete=" << has_incomplete
+              << ", num_buffer_loads=" << buf_load_subst.size();
+  }
+
+  if (!has_incomplete) {
+    SoftmaxRepairLog("trivial", "No incomplete buffer found, repairer is identity.");
+    return ReduceRepairer();
+  }
+
+  ffi::Map<Var, Var> x2xp;
+  BufAndVxT buf_and_vx;
+  for (const auto& kv : buf_load_subst) {
+    const BufferLoadNode* load = kv.first;
+    Var x = kv.second.first;
+    bool is_incomplete = kv.second.second;
+    if (!is_incomplete) {
+      continue;
+    }
+    Var x_prime = x.copy_with_suffix("_");
+    x2xp.Set(x, x_prime);
+    buf_and_vx.emplace_back(ffi::GetRef<BufferLoad>(load), x, x_prime);
+  }
+  if (x2xp.size() != 1) {
+    if (SoftmaxRepairLogEnabled()) {
+      LOG(INFO) << "[s_tir][softmax_repair][miss] Need exactly one incomplete symbolic var, got "
+                << x2xp.size() << ", g_expr=" << g_expr;
+    }
+    return std::nullopt;
+  }
+
+  // Softmax-specialized solver:
+  // if g(u, x') = g(u, x) * scale(x, x') then H(r, x, x') = r * scale.
+  auto IsSingleBufferAddReducer = [](const CommReducer& reducer) {
+    if (reducer->result.size() != 1) {
+      return false;
+    }
+    DataType dtype = reducer->result[0]->dtype;
+    Var a("a", dtype), b("b", dtype);
+    PrimExpr comb = reducer->operator()({a}, {b})[0];
+    return ExprDeepEqual()(comb, a + b);
+  };
+  if (!IsSingleBufferAddReducer(reducer)) {
+    SoftmaxRepairLog("miss", "Reducer is not single-buffer add in softmax-only matcher.");
+    return std::nullopt;
+  }
+
+  Var x = (*x2xp.begin()).first;
+  Var x_prime = (*x2xp.begin()).second;
+  auto uses_x = [&](const PrimExpr& e) {
+    return UsesVar(e, [node = x.get()](const VarNode* var) { return var == node; });
+  };
+  bool saw_x_exp_term = false;
+
+  std::function<std::optional<PrimExpr>(const PrimExpr&)> InferScale =
+      [&](const PrimExpr& e) -> std::optional<PrimExpr> {
+    if (const auto* cast = e.as<CastNode>()) {
+      return InferScale(cast->value);
+    }
+    if (const auto* add = e.as<AddNode>()) {
+      auto lhs = InferScale(add->a);
+      auto rhs = InferScale(add->b);
+      if (!lhs.has_value() || !rhs.has_value()) {
+        if (SoftmaxRepairLogEnabled()) {
+          LOG(INFO) << "[s_tir][softmax_repair][miss] Add term cannot infer uniform scale: " << e;
+        }
+        return std::nullopt;
+      }
+      // (v1 + v2) * s == v1*s + v2*s
+      if (!ExprDeepEqual()(lhs.value(), rhs.value())) {
+        if (SoftmaxRepairLogEnabled()) {
+          LOG(INFO) << "[s_tir][softmax_repair][miss] Add branches have different scales: lhs="
+                    << lhs.value() << ", rhs=" << rhs.value() << ", expr=" << e;
+        }
+        return std::nullopt;
+      }
+      return lhs;
+    }
+    if (const auto* mul = e.as<MulNode>()) {
+      auto lhs = InferScale(mul->a);
+      auto rhs = InferScale(mul->b);
+      if (!lhs.has_value() || !rhs.has_value()) {
+        if (SoftmaxRepairLogEnabled()) {
+          LOG(INFO) << "[s_tir][softmax_repair][miss] Mul term cannot infer scale: " << e;
+        }
+        return std::nullopt;
+      }
+      return lhs.value() * rhs.value();
+    }
+    if (const auto* call = e.as<CallNode>()) {
+      const auto* op = call->op.as<OpNode>();
+      if (op != nullptr && op->name == "tir.exp" && call->args.size() == 1) {
+        PrimExpr arg = call->args[0];
+        arith::PVar<PrimExpr> u;
+        arith::PConst<PrimExpr> px(x);
+        if ((u - px).Match(arg) && !uses_x(u.Eval())) {
+          saw_x_exp_term = true;
+          return exp(x - x_prime);
+        }
+        if ((px - u).Match(arg) && !uses_x(u.Eval())) {
+          saw_x_exp_term = true;
+          return exp(x_prime - x);
+        }
+        if (!uses_x(arg)) {
+          return make_const(e->dtype, 1);
+        }
+        return std::nullopt;
+      }
+    }
+    if (!uses_x(e)) {
+      return make_const(e->dtype, 1);
+    }
+    return std::nullopt;
+  };
+
+  auto scale_opt = InferScale(g_expr);
+  if (!scale_opt.has_value()) {
+    if (SoftmaxRepairLogEnabled()) {
+      LOG(INFO) << "[s_tir][softmax_repair][miss] Failed to infer multiplicative scale from g_expr="
+                << g_expr;
+    }
+    return std::nullopt;
+  }
+
+  Var r("r", g_expr->dtype);
+  arith::Analyzer analyzer;
+  PrimExpr scale = analyzer.Simplify(scale_opt.value());
+  if (!saw_x_exp_term) {
+    if (SoftmaxRepairLogEnabled()) {
+      LOG(INFO) << "[s_tir][softmax_repair][miss] No x-dependent exp term detected in g_expr=" << g_expr;
+    }
+    return std::nullopt;
+  }
+  bool scale_has_unexpected_vars =
+      UsesVar(scale, [x = x.get(), xp = x_prime.get()](const VarNode* var) {
+        return var != x && var != xp;
+      });
+  if (scale_has_unexpected_vars) {
+    if (SoftmaxRepairLogEnabled()) {
+      LOG(INFO) << "[s_tir][softmax_repair][miss] Scale contains unexpected vars: scale=" << scale;
+    }
+    return std::nullopt;
+  }
+  // NOTE: We intentionally avoid a strict `g(x') == g(x) * scale` deep-equality check here.
+  // For common softmax forms, arith simplification does not always canonicalize
+  // `exp(a - b) * exp(b - c)` into `exp(a - c)`, which can cause false-negative matcher misses.
+  // The structural constraints above (single incomplete x, exp-based x dependence,
+  // and scale vars limited to {x, x'}) are used as the matching guard instead.
+  PrimExpr h_expr = analyzer.Simplify(r * scale);
+  if (SoftmaxRepairLogEnabled()) {
+    LOG(INFO) << "[s_tir][softmax_repair][hit] scale=" << scale << ", h_expr=" << h_expr
+              << ", num_incomplete_buffers=" << buf_and_vx.size();
+    for (const auto& [buf_load, vx, vx_prime] : buf_and_vx) {
+      LOG(INFO) << "[s_tir][softmax_repair][hit] buffer=" << buf_load->buffer->name
+                << ", x=" << vx << ", x'=" << vx_prime;
+    }
+  }
+  return ReduceRepairer(h_expr, r, buf_and_vx);
+}
+
+ReduceRepairer ReduceRepairer::DeriveFromBlockExpr(const CommReducer& reducer, PrimExpr combiner_rhs,
+                                                   const ReduceBlockFrontier& frontier) {
+  if (SoftmaxRepairLogEnabled()) {
+    LOG(INFO) << "[s_tir][repair][enter] combiner_rhs=" << combiner_rhs;
+  }
+  auto softmax_repairer = DeriveSoftmaxRepairer(reducer, combiner_rhs, frontier);
+  if (softmax_repairer.has_value()) {
+    SoftmaxRepairLog("select", "Use softmax-specific repairer.");
+    return softmax_repairer.value();
+  }
+  SoftmaxRepairLog("fail_fast", "Softmax repairer did not match; raise error.");
+  TVM_FFI_ICHECK(false)
+      << "Softmax repairer failed to match combiner RHS in matcher-only mode. "
+      << "combiner_rhs=" << combiner_rhs;
+  return ReduceRepairer();
+}
+
+SBlock ReduceRepairer::RewriteBlockExpr(SBlock block, const ffi::Map<Var, PrimExpr>& iv_transform,
+                                        BufLoadRewriter buf_load_rewriter, PrimExpr load_condition,
+                                        arith::Analyzer& analyzer, bool apply_to_lhs) const {
+  int64_t repair_id = SoftmaxRepairLogEnabled() ? NextRepairRewriteId() : -1;
+  if (!h_expr_.defined()) {
+    if (SoftmaxRepairLogEnabled()) {
+      LOG(INFO) << "[s_tir][repair][rewrite#" << repair_id << "] block=" << block->name_hint
+                << ", skipped (identity repairer)";
+    }
+    return block;
+  }
+  auto red_match = MatchSelfReduction(std::nullopt, block, std::nullopt);
+  BufferStore new_store = red_match.update;
+  PrimExpr original_store_expr = red_match.update->value;
+  ffi::Array<BufferRegion> old_reads = block->reads;
+  ffi::Array<BufferRegion> old_writes = block->writes;
+
+  ffi::Map<Var, PrimExpr> vx_to_expr;
+  for (const auto& item : buf_and_vx_) {
+    BufferLoad old_buf_load = std::get<0>(item);
+    Var x = std::get<1>(item);
+    Var x_prime = std::get<2>(item);
+    auto new_buf_load = Downcast<BufferLoad>(Substitute(old_buf_load, iv_transform));
+    auto [prev_buf_load, curr_buf_load] = buf_load_rewriter(new_buf_load);
+    vx_to_expr.Set(x, prev_buf_load);
+    vx_to_expr.Set(x_prime, curr_buf_load);
+  }
+
+  PrimExpr our_expr = red_match.rhs;
+  PrimExpr their_expr = red_match.lhs;
+  if (apply_to_lhs) {
+    std::swap(our_expr, their_expr);
+  }
+  vx_to_expr.Set(vr_, our_expr);
+
+  PrimExpr new_expr = Substitute(h_expr_, vx_to_expr);
+  if (load_condition.defined()) {
+    new_expr = Select(load_condition, new_expr, our_expr);
+  }
+  new_expr = analyzer.Simplify(new_expr);
+
+  PrimExpr lhs_expr = their_expr;
+  PrimExpr rhs_expr = new_expr;
+  if (apply_to_lhs) {
+    std::swap(lhs_expr, rhs_expr);
+  }
+  PrimExpr full_expr = red_match.reducer->operator()({lhs_expr}, {rhs_expr})[0];
+  if (SoftmaxRepairLogEnabled()) {
+    LOG(INFO) << "[s_tir][repair][rewrite#" << repair_id << "] block=" << block->name_hint
+              << ", apply_to_lhs=" << apply_to_lhs;
+    LOG(INFO) << "[s_tir][repair][rewrite#" << repair_id << "] original_lhs=" << red_match.lhs
+              << ", original_rhs=" << red_match.rhs;
+    LOG(INFO) << "[s_tir][repair][rewrite#" << repair_id << "] store_before=" << original_store_expr;
+    LOG(INFO) << "[s_tir][repair][rewrite#" << repair_id << "] repaired_component=" << new_expr;
+    LOG(INFO) << "[s_tir][repair][rewrite#" << repair_id << "] store_after=" << full_expr;
+    if (block->name_hint == "T_batch_matmul_NN") {
+      LOG(INFO) << "[s_tir][repair][b5#" << repair_id
+                << "] matched_incomplete_buffers=" << buf_and_vx_.size();
+      for (const auto& item : buf_and_vx_) {
+        BufferLoad old_buf_load = std::get<0>(item);
+        Var x = std::get<1>(item);
+        Var x_prime = std::get<2>(item);
+        LOG(INFO) << "[s_tir][repair][b5#" << repair_id << "] buffer=" << old_buf_load->buffer->name
+                  << ", x=" << x << ", x'=" << x_prime;
+      }
+    }
+  }
+  new_store.CopyOnWrite()->value = full_expr;
+
+  {
+    auto block_ptr = block.CopyOnWrite();
+    block_ptr->body = new_store;
+    ffi::Map<Var, Buffer> empty_map;
+    auto rw_regions = GetSBlockReadWriteRegion(ffi::GetRef<SBlock>(block_ptr), empty_map);
+    block_ptr->reads = rw_regions[0].empty() ? old_reads : rw_regions[0];
+    block_ptr->writes = rw_regions[1].empty() ? old_writes : rw_regions[1];
+    block_ptr->reads = EnsureReadsCoverBufferLoads(block_ptr->reads, block_ptr->body);
+
+    // Ensure incomplete/frontier buffers referenced by the repaired expression are
+    // reflected in block reads. This keeps subsequent split_scan_buffer rewrites
+    // able to locate and replace scan-buffer accesses.
+    auto has_read_buffer = [&](const Buffer& buffer) {
+      for (const BufferRegion& region : block_ptr->reads) {
+        if (region->buffer.same_as(buffer)) {
+          return true;
+        }
+      }
+      return false;
+    };
+    for (const auto& item : buf_and_vx_) {
+      BufferLoad old_buf_load = std::get<0>(item);
+      if (has_read_buffer(old_buf_load->buffer)) {
+        continue;
+      }
+      ffi::Array<Range> full_region;
+      full_region.reserve(old_buf_load->buffer->shape.size());
+      for (const PrimExpr& dim : old_buf_load->buffer->shape) {
+        full_region.push_back(Range::FromMinExtent(0, dim));
+      }
+      block_ptr->reads.push_back(BufferRegion(old_buf_load->buffer, full_region));
+    }
+  }
+  if (SoftmaxRepairLogEnabled()) {
+    auto RegionNames = [](const ffi::Array<BufferRegion>& regions) {
+      std::ostringstream os;
+      for (int i = 0, n = static_cast<int>(regions.size()); i < n; ++i) {
+        if (i) {
+          os << ", ";
+        }
+        os << regions[i]->buffer->name;
+      }
+      return os.str();
+    };
+    LOG(INFO) << "[s_tir][repair][rewrite#" << repair_id << "] reads: "
+              << old_reads.size() << " -> " << block->reads.size() << " ["
+              << RegionNames(old_reads) << "] -> [" << RegionNames(block->reads) << "]";
+    LOG(INFO) << "[s_tir][repair][rewrite#" << repair_id << "] writes: "
+              << old_writes.size() << " -> " << block->writes.size() << " ["
+              << RegionNames(old_writes) << "] -> [" << RegionNames(block->writes) << "]";
+  }
+  return block;
+}
+
+SBlockRealize WithAnnotation(SBlockRealize block_realize, const ffi::String& attr_name,
+                             const ObjectRef& value) {
+  auto br_ptr = block_realize.CopyOnWrite();
+  br_ptr->block = s_tir::WithAnnotation(br_ptr->block.get(), attr_name, value);
+  return block_realize;
+}
+
+struct RFactorInternalProducts {
+  Buffer rf_buffer;
+  StmtSRef rf_block_sref;
+  WriteBackBlockCreator wb_block_creator;
+};
+
+RFactorInternalProducts RFactorInternal(ScheduleState self, const StmtSRef& scope_root_sref,
+                                        const StmtSRef& block_sref, const StmtSRef& loop_sref,
+                                        int factor_axis, bool add_annotations) {
+  auto loops = GetLoops(block_sref);
+  std::vector<For> inner_loops;
+  auto it = std::find(loops.begin(), loops.end(), loop_sref);
+  TVM_FFI_ICHECK(it != loops.end()) << "Target loop is not an ancestor of block";
+  for (auto jt = it + 1; jt != loops.end(); ++jt) {
+    inner_loops.push_back(ffi::GetRef<For>(TVM_SREF_TO_FOR(*jt)));
+  }
+  TVM_FFI_ICHECK(!inner_loops.empty()) << "Rolling-update expects loop_sref not innermost";
+  auto loop = ffi::GetRef<For>(TVM_SREF_TO_FOR(loop_sref));
+  auto block_realize = GetSBlockRealize(self, block_sref);
+  auto block = block_realize->block;
+  std::unordered_set<const VarNode*> reduce_loop_vars;
+  GetVarsTouchedByBlockIters(block_realize, nullptr, &reduce_loop_vars);
+
+  auto red_match = MatchSelfReduction(self, block, std::nullopt);
+  auto buf_store = red_match.update;
+  factor_axis = FactorAxisOutOfRangeError::CheckAndUpdate(self->mod, buf_store->buffer, factor_axis);
+  ffi::Array<Buffer> rf_buffers = CreateRFactorBuffers({buf_store}, factor_axis, loop.get());
+  TVM_FFI_ICHECK_EQ(rf_buffers.size(), 1);
+
+  auto loopvars2loop = GetLoopVar2LoopMap(LoopSRefs2Loops(loops));
+  RFactorBlockCreator rf_block_creator(block_realize, loop, {buf_store}, red_match.reducer,
+                                       rf_buffers, loopvars2loop, factor_axis, {red_match.rhs});
+  rf_block_creator.CreateBlock();
+  auto rf_br = rf_block_creator.new_block_realize_;
+  if (add_annotations) {
+    rf_br = WithAnnotation(
+        rf_br, tir::attr::tir_rfactor_data,
+        ffi::Array<ObjectRef>{Bool(false), red_match.update->buffer, Integer(factor_axis)});
+  }
+  Stmt rf_body = CreateLoopOutsideRfactorBlock(rf_br, inner_loops);
+
+  WriteBackBlockCreator wb_block_creator(block_realize, loop, {buf_store}, red_match.reducer,
+                                         rf_buffers, std::move(rf_block_creator.additional_iter_),
+                                         {red_match.lhs},
+                                         std::move(rf_block_creator.rf_buf_access_indices_));
+  wb_block_creator.CreateBlock();
+  auto wb_br = wb_block_creator.new_block_realize_;
+  if (add_annotations) {
+    wb_br = WithAnnotation(wb_br, tir::attr::tir_rfactor_data,
+                           ffi::Array<ObjectRef>{Bool(true), rf_buffers[0], Integer(factor_axis)});
+  }
+
+  SBlock old_scope_root_block = ffi::GetRef<SBlock>(TVM_SREF_TO_SBLOCK(scope_root_sref));
+  auto new_scope_root_block =
+      BlockReplacer::Replace(old_scope_root_block, rf_body, inner_loops[0], wb_br, block_realize,
+                             loop, reduce_loop_vars, loopvars2loop, rf_buffers);
+  self->Replace(scope_root_sref, new_scope_root_block,
+                {{old_scope_root_block, new_scope_root_block}, {block, wb_br->block}});
+  auto new_rf_sref = self->stmt2ref.at(rf_br->block.get());
+
+  return RFactorInternalProducts{rf_buffers[0], new_rf_sref, wb_block_creator};
+}
+
+}  // namespace
+
+StmtSRef RollingUpdate(ScheduleState self, const StmtSRef& block_sref, const StmtSRef& loop_sref,
+                       int factor_axis) {
+  // Step 1. Find reduce frontier and topological order.
+  StmtSRef scope_root_sref = GetScopeRoot(self, block_sref, /*require_stage_pipeline=*/false);
+  auto [frontier, topo_order] =
+      RollingUpdateBlockFrontier::Build(self, block_sref, loop_sref, scope_root_sref, factor_axis);
+
+  // Step 2. Convert frontier reductions to scan form.
+  frontier.ApplyAllReduceToScan(self, loop_sref);
+
+  // Step 3. Mock-inline topo chain into target block and derive repairer.
+  arith::Analyzer analyzer;
+  auto new_b0 = MockInlineBlocks(self, topo_order);
+  auto red_match = MatchSelfReduction(self, new_b0, std::nullopt);
+  auto repairer = ReduceRepairer::DeriveFromBlockExpr(red_match.reducer,
+                                                      analyzer.Simplify(red_match.rhs), frontier);
+
+  // Step 4. Reverse-compute-at all blocks in topo_order to target loop.
+  for (const StmtSRef& cur_sref : topo_order) {
+    bool under_loop = GetSRefLowestCommonAncestor({cur_sref, loop_sref}).same_as(loop_sref);
+    if (!under_loop) {
+      s_tir::UnsafeReverseComputeAt(self, cur_sref, loop_sref, /*preserve_unit_loops=*/true);
+    }
+  }
+
+  // Step 5. RFactor on target loop.
+  auto rfactor_result = RFactorInternal(self, scope_root_sref, block_sref, loop_sref, factor_axis,
+                                        /*add_annotations=*/false);
+
+  // Step 6. Rewrite write-back block using derived repairer.
+  auto wb_block = ffi::GetRef<SBlock>(TVM_SREF_TO_SBLOCK(block_sref));
+  Var rf_iv_var = wb_block->iter_vars[0]->var;
+  auto iv_var_map = rfactor_result.wb_block_creator.GetVarMap();
+  SBlock new_wb_block = repairer.RewriteBlockExpr(
+      wb_block, iv_var_map,
+      [&, &frontier = frontier](const BufferLoad& buf_load) {
+        size_t rf_dim = frontier.GetScanDim(buf_load->buffer).value();
+        BufferLoad prev_buf_load = buf_load;
+        prev_buf_load.CopyOnWrite()->indices.Set(rf_dim, rf_iv_var - 1);
+        BufferLoad curr_buf_load = buf_load;
+        curr_buf_load.CopyOnWrite()->indices.Set(rf_dim, rf_iv_var);
+        return std::make_pair(prev_buf_load, curr_buf_load);
+      },
+      /*load_condition=*/rf_iv_var > 0, analyzer, /*apply_to_lhs=*/true);
+  self->Replace(block_sref, new_wb_block, {{wb_block, new_wb_block}});
+  return rfactor_result.rf_block_sref;
+}
+
+StmtSRef SplitKUpdate(ScheduleState self, const StmtSRef& block_sref, const StmtSRef& loop_sref,
+                      int factor_axis) {
+  // Step 1. Find reduce frontier and topological order.
+  StmtSRef scope_root_sref = GetScopeRoot(self, block_sref, /*require_stage_pipeline=*/false);
+  // Rebuild producer/consumer relation before frontier walk. Previous split-k steps may have
+  // moved/replaced blocks (e.g. reverse-compute-root), and stale scope info can drop producers.
+  self->UpdateScopeSBlockInfo(GetSBlockRealize(self, scope_root_sref));
+  auto [frontier, topo_order] =
+      SplitKBlockFrontier::Build(self, block_sref, loop_sref, scope_root_sref);
+
+  // Step 2. Substitute reads from previous write-back buffers with rfactor buffers,
+  // then move topo blocks under the target loop.
+  std::vector<bool> block_modified(topo_order.size(), false);
+  for (size_t i = 0; i < topo_order.size(); ++i) {
+    block_modified[i] = frontier.InitiateBlockBufferSubst(self, topo_order[i], loop_sref);
+  }
+  self->UpdateScopeSBlockInfo(GetSBlockRealize(self, scope_root_sref));
+  for (size_t i = 0; i < topo_order.size(); ++i) {
+    const StmtSRef& cur_sref = topo_order[i];
+    bool under_loop = GetSRefLowestCommonAncestor({cur_sref, loop_sref}).same_as(loop_sref);
+    if (!under_loop) {
+      s_tir::UnsafeReverseComputeAt(self, cur_sref, loop_sref, /*preserve_unit_loops=*/true);
+    }
+    if (block_modified[i]) {
+      frontier.FinishBlockBufferSubst(self, cur_sref, loop_sref);
+    }
+  }
+
+  // Step 3. Mock-inline topo chain into target block and derive repairer.
+  arith::Analyzer analyzer;
+  auto new_b0 = MockInlineBlocks(self, topo_order);
+  auto red_match = MatchSelfReduction(self, new_b0, std::nullopt);
+  auto repairer = ReduceRepairer::DeriveFromBlockExpr(red_match.reducer,
+                                                      analyzer.Simplify(red_match.rhs), frontier);
+
+  // Step 4. RFactor on target loop, with split-k annotations.
+  // Refresh target/root srefs after step-2 movement/substitution so rfactor sees current IR.
+  ffi::String target_block_name = TVM_SREF_TO_SBLOCK(block_sref)->name_hint;
+  StmtSRef cur_block_sref = FindUniqueBlockByName(self, target_block_name);
+  StmtSRef cur_scope_root_sref =
+      GetScopeRoot(self, cur_block_sref, /*require_stage_pipeline=*/false);
+  auto rfactor_result = RFactorInternal(self, cur_scope_root_sref, cur_block_sref, loop_sref,
+                                        factor_axis, /*add_annotations=*/true);
+
+  // Step 5. Rewrite write-back block using derived repairer.
+  auto wb_block = ffi::GetRef<SBlock>(TVM_SREF_TO_SBLOCK(cur_block_sref));
+  Var rf_iv_var = wb_block->iter_vars[0]->var;
+  auto iv_var_map = rfactor_result.wb_block_creator.GetVarMap();
+  SBlock new_wb_block = repairer.RewriteBlockExpr(
+      wb_block, iv_var_map,
+      [&, &frontier = frontier](const BufferLoad& buf_load) {
+        auto [wb_buffer, rf_dim] = frontier.GetWBBufferFromRFBuffer(buf_load->buffer).value();
+        BufferLoad prev_buf_load = buf_load;
+        prev_buf_load.CopyOnWrite()->indices.Set(rf_dim, rf_iv_var);
+        ffi::Array<PrimExpr> curr_indices = buf_load->indices;
+        curr_indices.erase(curr_indices.begin() + rf_dim);
+        BufferLoad curr_buf_load(wb_buffer, curr_indices);
+        return std::make_pair(prev_buf_load, curr_buf_load);
+      },
+      /*load_condition=*/PrimExpr(), analyzer, /*apply_to_lhs=*/false);
+  self->Replace(cur_block_sref, new_wb_block, {{wb_block, new_wb_block}});
+
+  // Step 6. Pull write-back block out to scope root for stable split-k accumulation semantics.
+  StmtSRef new_wb_sref = self->stmt2ref.at(new_wb_block.get());
+  s_tir::ReverseComputeRoot(self, new_wb_sref);
+  return rfactor_result.rf_block_sref;
+}
+
 /******** InstructionKind Registration ********/
 
 struct DecomposeReductionTraits : public UnpackedInstTraits<DecomposeReductionTraits> {
@@ -1347,8 +2367,95 @@ struct RFactorTraits : public UnpackedInstTraits<RFactorTraits> {
   friend struct ::tvm::s_tir::UnpackedInstTraits;
 };
 
+struct RollingUpdateTraits : public UnpackedInstTraits<RollingUpdateTraits> {
+  static constexpr const char* kName = "RollingUpdate";
+  static constexpr bool kIsPure = false;
+
+ private:
+  static constexpr size_t kNumInputs = 2;
+  static constexpr size_t kNumAttrs = 1;
+  static constexpr size_t kNumDecisions = 0;
+
+  static SBlockRV UnpackedApplyToSchedule(Schedule sch, SBlockRV block_rv, LoopRV loop_rv,
+                                          Integer factor_axis) {
+    return sch->RollingUpdate(block_rv, loop_rv, factor_axis->value);
+  }
+
+  static ffi::String UnpackedAsPython(ffi::Array<ffi::String> outputs, ffi::String block_rv,
+                                      ffi::String loop_rv, Integer factor_axis) {
+    PythonAPICall py("rolling_update");
+    py.Input("block", block_rv);
+    py.Input("loop", loop_rv);
+    py.Input("factor_axis", factor_axis->value);
+    py.SingleOutput(outputs);
+    return py.Str();
+  }
+
+  template <typename>
+  friend struct ::tvm::s_tir::UnpackedInstTraits;
+};
+
+struct SplitKUpdateTraits : public UnpackedInstTraits<SplitKUpdateTraits> {
+  static constexpr const char* kName = "SplitKUpdate";
+  static constexpr bool kIsPure = false;
+
+ private:
+  static constexpr size_t kNumInputs = 2;
+  static constexpr size_t kNumAttrs = 1;
+  static constexpr size_t kNumDecisions = 0;
+
+  static SBlockRV UnpackedApplyToSchedule(Schedule sch, SBlockRV block_rv, LoopRV loop_rv,
+                                          Integer factor_axis) {
+    return sch->SplitKUpdate(block_rv, loop_rv, factor_axis->value);
+  }
+
+  static ffi::String UnpackedAsPython(ffi::Array<ffi::String> outputs, ffi::String block_rv,
+                                      ffi::String loop_rv, Integer factor_axis) {
+    PythonAPICall py("split_k_update");
+    py.Input("block", block_rv);
+    py.Input("loop", loop_rv);
+    py.Input("factor_axis", factor_axis->value);
+    py.SingleOutput(outputs);
+    return py.Str();
+  }
+
+  template <typename>
+  friend struct ::tvm::s_tir::UnpackedInstTraits;
+};
+
+struct SplitScanBufferTraits : public UnpackedInstTraits<SplitScanBufferTraits> {
+  static constexpr const char* kName = "SplitScanBuffer";
+  static constexpr bool kIsPure = false;
+
+ private:
+  static constexpr size_t kNumInputs = 2;
+  static constexpr size_t kNumAttrs = 1;
+  static constexpr size_t kNumDecisions = 0;
+
+  static ffi::Array<SBlockRV> UnpackedApplyToSchedule(Schedule sch, SBlockRV block_rv,
+                                                      LoopRV loop_rv, Integer write_buffer_index) {
+    return sch->SplitScanBuffer(block_rv, loop_rv, write_buffer_index->value);
+  }
+
+  static ffi::String UnpackedAsPython(ffi::Array<ffi::String> outputs, ffi::String block_rv,
+                                      ffi::String loop_rv, Integer write_buffer_index) {
+    PythonAPICall py("split_scan_buffer");
+    py.Input("block", block_rv);
+    py.Input("loop", loop_rv);
+    py.Input("write_buffer_index", write_buffer_index->value);
+    py.OutputList(outputs);
+    return py.Str();
+  }
+
+  template <typename>
+  friend struct ::tvm::s_tir::UnpackedInstTraits;
+};
+
 TVM_REGISTER_INST_KIND_TRAITS(RFactorTraits);
 TVM_REGISTER_INST_KIND_TRAITS(DecomposeReductionTraits);
+TVM_REGISTER_INST_KIND_TRAITS(RollingUpdateTraits);
+TVM_REGISTER_INST_KIND_TRAITS(SplitKUpdateTraits);
+TVM_REGISTER_INST_KIND_TRAITS(SplitScanBufferTraits);
 
 /******** FFI ********/
 

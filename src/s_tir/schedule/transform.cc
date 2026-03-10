@@ -18,6 +18,7 @@
  */
 
 #include <tvm/ffi/reflection/registry.h>
+#include <tvm/arith/pattern.h>
 
 #include "../../tir/transform/ir_utils.h"
 #include "./utils.h"
@@ -235,6 +236,115 @@ Stmt ReplaceBufferMutator::VisitStmt_(const SBlockNode* block) {
     }
     return new_block;
   }
+}
+
+/******** Replace BufferLoad ********/
+class BufferLoadSubst : public StmtExprMutator {
+ public:
+  explicit BufferLoadSubst(std::function<PrimExpr(const BufferLoadNode*)> subst)
+      : subst_(std::move(subst)) {}
+
+ private:
+  PrimExpr VisitExpr_(const BufferLoadNode* op) final { return subst_(op); }
+
+  Stmt VisitStmt_(const SBlockNode* op) final {
+    auto block = Downcast<SBlock>(StmtExprMutator::VisitStmt_(op));
+    if (block.get() == op) {
+      return block;
+    }
+    auto* n = block.CopyOnWrite();
+    ffi::Map<Var, Buffer> empty_map;
+    auto rw_regions = GetSBlockReadWriteRegion(block, empty_map);
+    n->reads = std::move(rw_regions[0]);
+    n->writes = std::move(rw_regions[1]);
+    return block;
+  }
+
+  std::function<PrimExpr(const BufferLoadNode*)> subst_;
+};
+
+PrimExpr ReplaceBufferLoads(PrimExpr expr, std::function<PrimExpr(const BufferLoadNode*)> subst) {
+  return BufferLoadSubst(std::move(subst))(expr);
+}
+
+Stmt ReplaceBufferLoads(Stmt stmt, std::function<PrimExpr(const BufferLoadNode*)> subst) {
+  return BufferLoadSubst(std::move(subst))(stmt);
+}
+
+/******** IterVar-related Mutations ********/
+void MutateAndReplaceSBlockRealize(ScheduleState& self, const StmtSRef& block_sref,
+                                   std::function<SBlockRealize(SBlockRealize)> mutator) {
+  struct Mutator : public StmtExprMutator {
+    Mutator(SBlock target_block, std::function<SBlockRealize(SBlockRealize)> mutator)
+        : target_block_(std::move(target_block)), mutator_(std::move(mutator)) {}
+
+    Stmt VisitStmt_(const SBlockRealizeNode* op) final {
+      if (op->block.same_as(target_block_)) {
+        SBlockRealize new_br = mutator_(ffi::GetRef<SBlockRealize>(op));
+        block_sref_reuse_.Set(op->block, new_br->block);
+        return new_br;
+      }
+      return StmtExprMutator::VisitStmt_(op);
+    }
+
+    SBlock target_block_;
+    std::function<SBlockRealize(SBlockRealize)> mutator_;
+    ffi::Map<SBlock, SBlock> block_sref_reuse_;
+  };
+
+  const StmtSRefNode* parent_node = block_sref->parent;
+  TVM_FFI_ICHECK(parent_node != nullptr)
+      << "StmtSRef has no parent (root block), which is not supported";
+  StmtSRef parent_sref = ffi::GetRef<StmtSRef>(parent_node);
+  Mutator stmt_mutator(ffi::GetRef<SBlock>(TVM_SREF_TO_SBLOCK(block_sref)), std::move(mutator));
+  Stmt new_parent_stmt = stmt_mutator(ffi::GetRef<Stmt>(parent_sref->stmt));
+  self->Replace(parent_sref, new_parent_stmt, stmt_mutator.block_sref_reuse_);
+}
+
+std::pair<SBlockRealize, IterVar> SplitVarFromIterVars(SBlockRealize br, Var var, Range range) {
+  std::vector<size_t> indices;
+  for (size_t i = 0; i < br->iter_values.size(); ++i) {
+    PrimExpr expr = br->iter_values[i];
+    if (UsesVar(expr, [&](const VarNode* var_node) { return var_node == var.get(); })) {
+      indices.push_back(i);
+    }
+  }
+  TVM_FFI_ICHECK(indices.size() <= 1)
+      << "Multiple IterVars use the same loop variable " << var << " in block " << br;
+  if (indices.empty()) {
+    ffi::Array<PrimExpr> new_iter_values = br->iter_values;
+    Var new_iv_var = var.copy_with_name("v_" + var->name_hint);
+    IterVar new_iv(range, new_iv_var, IterVarType::kDataPar, "");
+    new_iter_values.push_back(var);
+    SBlock new_block = br->block;
+    new_block.CopyOnWrite()->iter_vars.push_back(new_iv);
+    return {SBlockRealize(new_iter_values, br->predicate, new_block, br->span), new_iv};
+  }
+  if (br->iter_values[indices[0]].same_as(var)) {
+    return {br, br->block->iter_vars[indices[0]]};
+  }
+
+  size_t iv_index = indices[0];
+  ffi::Array<PrimExpr> linear_terms = arith::DetectLinearEquation(br->iter_values[iv_index], {var});
+  TVM_FFI_ICHECK(!linear_terms.empty());
+  PrimExpr coef = linear_terms[0];
+  PrimExpr other_terms = linear_terms[1];
+  IterVar iv = br->block->iter_vars[iv_index];
+  IterVar iv0(range, iv->var.copy_with_suffix("_0"), iv->iter_type, iv->thread_tag);
+  PrimExpr expr0 = var;
+  IterVar iv1(Range::FromMinExtent(make_zero(coef.dtype()), coef), iv->var.copy_with_suffix("_1"),
+              iv->iter_type, iv->thread_tag);
+  PrimExpr expr1 = other_terms;
+
+  SBlock new_block = Downcast<SBlock>(Substitute(br->block, {{iv->var, iv0->var * coef + iv1->var}}));
+  ffi::Array<IterVar> new_ivars = new_block->iter_vars;
+  ffi::Array<PrimExpr> new_it_values = br->iter_values;
+  new_ivars.Set(iv_index, iv0);
+  new_it_values.Set(iv_index, expr0);
+  new_ivars.insert(new_ivars.begin() + iv_index + 1, iv1);
+  new_it_values.insert(new_it_values.begin() + iv_index + 1, expr1);
+  new_block.CopyOnWrite()->iter_vars = new_ivars;
+  return {SBlockRealize(new_it_values, br->predicate, new_block, br->span), iv0};
 }
 
 /******** SBlock Removal ********/

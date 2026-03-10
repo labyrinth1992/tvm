@@ -463,6 +463,12 @@ TVM_DLL StmtSRef WriteAt(ScheduleState self, const StmtSRef& loop_sref, const St
  */
 TVM_DLL void ComputeAt(ScheduleState self, const StmtSRef& block_sref, const StmtSRef& loop_sref,
                        bool preserve_unit_loops, int index = -1);
+
+/*!
+ * \brief Unsafe variant of ComputeAt with relaxed legality checks.
+ */
+TVM_DLL void UnsafeComputeAt(ScheduleState self, const StmtSRef& block_sref,
+                             const StmtSRef& loop_sref, bool preserve_unit_loops, int index = -1);
 /*!
  * \brief Move a consumer block under the specific loop, and regenerate the
  * loops induced by the block so that the buffer region consumed by the consumer block could
@@ -485,6 +491,18 @@ TVM_DLL void ComputeAt(ScheduleState self, const StmtSRef& block_sref, const Stm
  */
 TVM_DLL void ReverseComputeAt(ScheduleState self, const StmtSRef& block_sref,
                               const StmtSRef& loop_sref, bool preserve_unit_loops, int index = -1);
+
+/*!
+ * \brief Unsafe variant of ReverseComputeAt with relaxed legality checks.
+ */
+TVM_DLL void UnsafeReverseComputeAt(ScheduleState self, const StmtSRef& block_sref,
+                                    const StmtSRef& loop_sref, bool preserve_unit_loops,
+                                    int index = -1);
+
+/*!
+ * \brief Move a block to the scope root while preserving producer-before-consumer ordering.
+ */
+TVM_DLL void ReverseComputeRoot(ScheduleState self, const StmtSRef& block_sref);
 /*!
  * \brief Inline a block into its consumer(s). It requires:
  * 1) The block is a complete non-root block, which only produces one buffer
@@ -548,6 +566,33 @@ TVM_DLL StmtSRef DecomposeReduction(ScheduleState self, const StmtSRef& block_sr
  * \return The sref of the rfactor block
  */
 TVM_DLL StmtSRef RFactor(ScheduleState self, const StmtSRef& loop_sref, int factor_axis);
+
+/*!
+ * \brief Transform a reduction block into scan form along `loop_sref`.
+ */
+TVM_DLL void ReduceToScan(ScheduleState self, const StmtSRef& block_sref,
+                          const StmtSRef& loop_sref, int write_buffer_index, int axis);
+
+/*!
+ * \brief Perform rolling-update rewrite on a reduction chain.
+ * \return The created rfactor block.
+ */
+TVM_DLL StmtSRef RollingUpdate(ScheduleState self, const StmtSRef& block_sref,
+                               const StmtSRef& loop_sref, int factor_axis);
+
+/*!
+ * \brief Perform split-k-update rewrite on a reduction chain.
+ * \return The created rfactor block.
+ */
+TVM_DLL StmtSRef SplitKUpdate(ScheduleState self, const StmtSRef& block_sref,
+                              const StmtSRef& loop_sref, int factor_axis);
+
+/*!
+ * \brief Split scan buffer produced by block into prev/next double buffers.
+ * \return The inserted init/copy blocks.
+ */
+TVM_DLL ffi::Array<StmtSRef> SplitScanBuffer(ScheduleState self, const StmtSRef& block_sref,
+                                             const StmtSRef& loop_sref, int write_buffer_index);
 /******** Schedule: SBlock annotation ********/
 
 /*!

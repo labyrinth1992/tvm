@@ -241,7 +241,10 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = tvm::ffi::reflection;
   refl::GlobalDef()
       .def_method("s_tir.schedule.ScheduleDecomposeReduction", &ScheduleNode::DecomposeReduction)
-      .def_method("s_tir.schedule.ScheduleRFactor", &ScheduleNode::RFactor);
+      .def_method("s_tir.schedule.ScheduleRFactor", &ScheduleNode::RFactor)
+      .def_method("s_tir.schedule.ScheduleRollingUpdate", &ScheduleNode::RollingUpdate)
+      .def_method("s_tir.schedule.ScheduleSplitKUpdate", &ScheduleNode::SplitKUpdate)
+      .def_method("s_tir.schedule.ScheduleSplitScanBuffer", &ScheduleNode::SplitScanBuffer);
 }
 /******** (FFI) SBlock annotation ********/
 TVM_FFI_STATIC_INIT_BLOCK() {

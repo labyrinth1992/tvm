@@ -114,6 +114,10 @@ class TracedScheduleNode : public ConcreteScheduleNode {
   /******** Schedule: Reduction ********/
   SBlockRV DecomposeReduction(const SBlockRV& block_rv, const LoopRV& loop_rv) final;
   SBlockRV RFactor(const LoopRV& loop_rv, int factor_axis) final;
+  SBlockRV RollingUpdate(const SBlockRV& block_rv, const LoopRV& loop_rv, int factor_axis) final;
+  SBlockRV SplitKUpdate(const SBlockRV& block_rv, const LoopRV& loop_rv, int factor_axis) final;
+  ffi::Array<SBlockRV> SplitScanBuffer(const SBlockRV& block_rv, const LoopRV& loop_rv,
+                                       int write_buffer_index) final;
   /******** Schedule: SBlock annotation ********/
   void StorageAlign(const SBlockRV& block_rv, int buffer_index, int axis, int factor,
                     int offset) final;

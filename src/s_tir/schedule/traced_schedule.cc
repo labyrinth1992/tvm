@@ -568,6 +568,41 @@ SBlockRV TracedScheduleNode::RFactor(const LoopRV& loop_rv, int factor_axis) {
   return result;
 }
 
+SBlockRV TracedScheduleNode::RollingUpdate(const SBlockRV& block_rv, const LoopRV& loop_rv,
+                                           int factor_axis) {
+  SBlockRV result = ConcreteScheduleNode::RollingUpdate(block_rv, loop_rv, factor_axis);
+  static const InstructionKind& kind = InstructionKind::Get("RollingUpdate");
+  trace_->Append(/*inst=*/Instruction(/*kind=*/kind,
+                                      /*inputs=*/{block_rv, loop_rv},
+                                      /*attrs=*/{Integer(factor_axis)},
+                                      /*outputs=*/{result}));
+  return result;
+}
+
+SBlockRV TracedScheduleNode::SplitKUpdate(const SBlockRV& block_rv, const LoopRV& loop_rv,
+                                          int factor_axis) {
+  SBlockRV result = ConcreteScheduleNode::SplitKUpdate(block_rv, loop_rv, factor_axis);
+  static const InstructionKind& kind = InstructionKind::Get("SplitKUpdate");
+  trace_->Append(/*inst=*/Instruction(/*kind=*/kind,
+                                      /*inputs=*/{block_rv, loop_rv},
+                                      /*attrs=*/{Integer(factor_axis)},
+                                      /*outputs=*/{result}));
+  return result;
+}
+
+ffi::Array<SBlockRV> TracedScheduleNode::SplitScanBuffer(const SBlockRV& block_rv,
+                                                         const LoopRV& loop_rv,
+                                                         int write_buffer_index) {
+  ffi::Array<SBlockRV> results =
+      ConcreteScheduleNode::SplitScanBuffer(block_rv, loop_rv, write_buffer_index);
+  static const InstructionKind& kind = InstructionKind::Get("SplitScanBuffer");
+  trace_->Append(/*inst=*/Instruction(/*kind=*/kind,
+                                      /*inputs=*/{block_rv, loop_rv},
+                                      /*attrs=*/{Integer(write_buffer_index)},
+                                      /*outputs=*/results));
+  return results;
+}
+
 /******** Schedule: SBlock annotation ********/
 
 void TracedScheduleNode::StorageAlign(const SBlockRV& block_rv, int buffer_index, int axis,

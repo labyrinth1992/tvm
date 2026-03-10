@@ -169,6 +169,28 @@ class ReplaceBufferMutator : public StmtExprMutator {
   ffi::Map<SBlock, SBlock>* block_sref_reuse_;
 };
 
+/******** Buffer Load Substitution ********/
+
+PrimExpr ReplaceBufferLoads(PrimExpr expr, std::function<PrimExpr(const BufferLoadNode*)> subst);
+
+Stmt ReplaceBufferLoads(Stmt stmt, std::function<PrimExpr(const BufferLoadNode*)> subst);
+
+/******** IterVar-related Mutations ********/
+
+/*!
+ * \brief Mutate and replace the block's SBlockRealize.
+ * \note This is implemented by mutating the parent stmt of the target block.
+ * \note This function does not work on the root block.
+ */
+void MutateAndReplaceSBlockRealize(ScheduleState& self, const StmtSRef& block_sref,
+                                   std::function<SBlockRealize(SBlockRealize)> mutator);
+
+/*!
+ * \brief Convert IterVars of a SBlockRealize so that it has an IterVar that maps exactly to `var`.
+ * \return A pair (the new SBlockRealize, the new IterVar).
+ */
+std::pair<SBlockRealize, IterVar> SplitVarFromIterVars(SBlockRealize br, Var var, Range range);
+
 /******** SBlock Removal ********/
 
 /*!

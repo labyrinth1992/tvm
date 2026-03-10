@@ -652,6 +652,33 @@ class ScheduleNode : public runtime::Object {
    * \return The rfactor block
    */
   virtual SBlockRV RFactor(const LoopRV& loop_rv, int factor_axis) = 0;
+  /*!
+   * \brief Generalized fusion for rolling-update style reduction rewrite.
+   * \param block_rv The target reduction block to rewrite.
+   * \param loop_rv The loop to fuse the update under.
+   * \param factor_axis The axis where the rfactor dimension is inserted.
+   * \return The rfactor block created by rolling update.
+   */
+  virtual SBlockRV RollingUpdate(const SBlockRV& block_rv, const LoopRV& loop_rv,
+                                 int factor_axis) = 0;
+  /*!
+   * \brief Split-K variant of rolling update.
+   * \param block_rv The target reduction block to rewrite.
+   * \param loop_rv The loop to fuse/split under.
+   * \param factor_axis The axis where the rfactor dimension is inserted.
+   * \return The rfactor block created by split-k update.
+   */
+  virtual SBlockRV SplitKUpdate(const SBlockRV& block_rv, const LoopRV& loop_rv,
+                                int factor_axis) = 0;
+  /*!
+   * \brief Split a scan buffer into prev/curr buffers for scan-based updates.
+   * \param block_rv The scan block.
+   * \param loop_rv The scan loop.
+   * \param write_buffer_index The index of write buffer to split.
+   * \return The new blocks generated after splitting.
+   */
+  virtual ffi::Array<SBlockRV> SplitScanBuffer(const SBlockRV& block_rv, const LoopRV& loop_rv,
+                                               int write_buffer_index) = 0;
   /******** Schedule: SBlock annotation ********/
   /*!
    * \brief Set alignment requirement for specific dimension such that
